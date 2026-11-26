@@ -304,12 +304,13 @@ def _free_vram():
     Best-effort VRAM/RAM cleanup before (re)initializing heavy models.
     Safe to call on CPU-only systems.
     """
+    # Collect first so tensors freed by GC are returned to the driver by empty_cache
     try:
-        torch.cuda.empty_cache()
+        gc.collect()
     except Exception:
         pass
     try:
-        gc.collect()
+        torch.cuda.empty_cache()
     except Exception:
         pass
 
@@ -366,7 +367,29 @@ def get_or_load_model():
         if hasattr(MODEL, "eval"):
             MODEL.eval()
         print(f"Model loaded on device: {getattr(MODEL, 'device', 'unknown')}")
+    elif DEVICE != "cpu" and str(MODEL.device) != DEVICE:
+        # Was parked in system RAM (e.g. during Whisper validation); bring it back
+        restore_tts_model()
     return MODEL
+
+
+def offload_tts_model():
+    """Move the TTS model to system RAM to free VRAM (e.g. for Whisper)."""
+    if MODEL is None or DEVICE == "cpu" or str(MODEL.device) == "cpu":
+        return
+    t0 = time.time()
+    MODEL.to("cpu")
+    _free_vram()
+    print(f"\033[32m[DEBUG] TTS model offloaded to CPU RAM ({time.time() - t0:.1f}s).\033[0m")
+
+
+def restore_tts_model():
+    """Move the TTS model back to DEVICE after offload_tts_model()."""
+    if MODEL is None or str(MODEL.device) == DEVICE:
+        return
+    t0 = time.time()
+    MODEL.to(DEVICE)
+    print(f"\033[32m[DEBUG] TTS model restored to {DEVICE} ({time.time() - t0:.1f}s).\033[0m")
 
 try:
     get_or_load_model()
@@ -1365,14 +1388,16 @@ def process_text_for_tts(
         if not bypass_whisper_checking:
             print(f"\033[32m[DEBUG] Validating all candidates with Whisper for all chunks (sequentially)...\033[0m")
 
-            # Purge as much memory as possible before initializing Whisper
-            _free_vram()
-
             model_key = whisper_model_map.get(whisper_model_name, "medium")
-            tracker.message(f"Loading Whisper ({model_key})…")
-            whisper_model = load_whisper_backend(model_key, use_faster_whisper, DEVICE)
+
+            def swap_to_whisper():
+                # Park the TTS model in system RAM so Whisper has the VRAM to itself
+                offload_tts_model()
+                tracker.message(f"Loading Whisper ({model_key})…")
+                return load_whisper_backend(model_key, use_faster_whisper, DEVICE)
 
             try:
+                whisper_model = swap_to_whisper()
                 all_candidates = []
                 for chunk_idx, candidates in chunk_candidate_map.items():
                     for cand in candidates:
@@ -1424,6 +1449,11 @@ def process_text_for_tts(
                     tracker.message(f"Retry attempt {chunk_attempts[still_need_retry[0]]+1}/{max_attempts_per_candidate}: "
                                     f"regenerating {len(still_need_retry)} chunk(s) that failed Whisper")
 
+                    # Swap Whisper out and the TTS model back in for regeneration
+                    whisper_model = None
+                    _free_vram()
+                    restore_tts_model()
+
                     retry_candidate_map = {}
                     # Honour the parallel setting: one worker runs retries sequentially.
                     retry_workers = num_parallel_workers if enable_parallel else 1
@@ -1451,6 +1481,7 @@ def process_text_for_tts(
                                     f.cancel()
                                 raise GenerationStopped()
 
+                    whisper_model = swap_to_whisper()
                     for chunk_idx, candidates in retry_candidate_map.items():
                         for cand in candidates:
                             check_stop()
@@ -1494,15 +1525,11 @@ def process_text_for_tts(
                     elif sentence_groups[chunk_idx].strip():
                         print(f"[ERROR] No candidates were generated for chunk {chunk_idx}.")
             finally:
-                # Clean up Whisper model
-                try:
-                    del whisper_model
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    gc.collect()
-                    print("\033[32m[DEBUG] Whisper model deleted and VRAM cache cleared.\033[0m")
-                except Exception as e:
-                    print(f"\033[32m[DEBUG] Could not delete Whisper model: {e}\033[0m")
+                # Clean up Whisper model, then bring the TTS model back
+                whisper_model = None
+                _free_vram()
+                print("\033[32m[DEBUG] Whisper model deleted and VRAM cache cleared.\033[0m")
+                restore_tts_model()
         else:
             # Bypass Whisper: use the first usable candidate per chunk (generation
             # stops after the first successful candidate in bypass mode).

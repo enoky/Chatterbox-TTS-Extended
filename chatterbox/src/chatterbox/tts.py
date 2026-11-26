@@ -89,6 +89,21 @@ class ChatterboxTTS:
         # self.watermarker = perth.PerthImplicitWatermarker()
         self.default_conds = conds
 
+    def to(self, device) -> 'ChatterboxTTS':
+        """Move all weights and cached conditionals to `device` (e.g. "cpu" to free VRAM
+        while another model runs, then back to "cuda"). Weight dtypes are kept."""
+        device = str(device)
+        # The CUDA-graph decoder holds a GPU KV cache and graph tied to the old weights;
+        # drop it so it is recaptured on next use.
+        self.t3._graph_decoder = None
+        self.t3.to(device)
+        self.s3gen.to(device)
+        self.ve.to(device)
+        for c in {id(c): c for c in (self.conds, self.default_conds) if c is not None}.values():
+            c.to(device)
+        self.device = device
+        return self
+
     @classmethod
     def from_local(cls, ckpt_dir, device) -> 'ChatterboxTTS':
         ckpt_dir = Path(ckpt_dir)
