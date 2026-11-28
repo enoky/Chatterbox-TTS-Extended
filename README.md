@@ -222,6 +222,16 @@ Convert any voice to sound like another!
 
 No local GPU? Click the **Open in Colab** badge at the top of this page, switch the runtime to a **T4 GPU**, and run the cells in order. The Launch cell prints a public `trycloudflare.com` link (a free Cloudflare quick tunnel, since Gradio's `gradio.live` share servers often refuse Colab) and also embeds the UI in the notebook. Outputs can be saved to Google Drive or downloaded as a zip.
 
+### Run on RunPod
+
+Want a bigger or faster GPU? Use [`Chatterbox_TTS_Extended_RunPod.ipynb`](Chatterbox_TTS_Extended_RunPod.ipynb) on a [RunPod](https://www.runpod.io/) GPU pod:
+
+1. Create a pod from an official **RunPod PyTorch** template (12 GB+ VRAM, ~30 GB volume disk) and add **7860** to its exposed HTTP ports.
+2. Open **Jupyter Lab**, then in a terminal run `cd /workspace && git clone https://github.com/enoky/Chatterbox-TTS-Extended.git`.
+3. Open `Chatterbox-TTS-Extended/Chatterbox_TTS_Extended_RunPod.ipynb` and run the cells in order.
+
+The Launch cell prints the pod's `https://<pod-id>-7860.proxy.runpod.net` link. If port 7860 isn't exposed, it falls back to a Cloudflare tunnel. The repo, outputs and downloaded models are kept on the `/workspace` volume, so they survive pod restarts. Python packages don't, so re-run the first two cells after a restart.
+
 ### Run locally
 
 Requires **Python 3.10.x** and **[FFmpeg](https://ffmpeg.org/download.html)** (on PATH).
