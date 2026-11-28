@@ -66,9 +66,7 @@ import inspect, traceback
 from chatterbox.src.chatterbox.vc import ChatterboxVC
 import tempfile
 import shutil
-import platform
-import hashlib
-import urllib.request
+from deepfilter_bin import find_or_fetch_deep_filter as _find_or_fetch_deep_filter
 try:
     import pyrnnoise
     _PYRNNOISE_AVAILABLE = True
@@ -680,82 +678,13 @@ def _apply_arnndn_in_place(wav_output_path):
 
 
 # --- DeepFilterNet3 (optional, higher-quality denoise backend) ---
-# Runs the official standalone `deep-filter` binary (DFN3 model built in). The
-# `deepfilternet` Python package isn't usable here: it pins numpy<2 and has no
-# wheels for Python 3.12+.
+# Runs the official standalone `deep-filter` binary (DFN3 model built in); see
+# deepfilter_bin.py for how it is located or downloaded.
 DENOISE_BACKEND_RNNOISE = "RNNoise (fast)"
 DENOISE_BACKEND_DFN3 = "DeepFilterNet3 (higher quality, slower)"
 DENOISE_BACKENDS = [DENOISE_BACKEND_RNNOISE, DENOISE_BACKEND_DFN3]
 
-_DEEP_FILTER_VERSION = "0.5.6"
-_DEEP_FILTER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deepfilternet")
-_DEEP_FILTER_URL = "https://github.com/Rikorose/DeepFilterNet/releases/download/v{ver}/deep-filter-{ver}-{target}"
-# (platform.system(), normalized machine) -> (release target, SHA-256 of the v0.5.6 asset)
-_DEEP_FILTER_ASSETS = {
-    ("Linux", "x86_64"): ("x86_64-unknown-linux-musl", "70775e251eee44c0f2451a1e833326cf8bcbbe304d3e7cd12851e6fce72ef7da"),
-    ("Linux", "aarch64"): ("aarch64-unknown-linux-gnu", "14e02a1c0028f3ca0bdf83b62b3336e56ba0556894ef295a95e8573f06557166"),
-    ("Darwin", "x86_64"): ("x86_64-apple-darwin", "d3be84003acb7c23e738ad7f70a158ec779a8d233a82e7fa3e717d112eb5b50f"),
-    ("Darwin", "aarch64"): ("aarch64-apple-darwin", "4601e7f4e4c03e59a4c5b5000216ef3add3e808799cfccd95e14e83ea4611081"),
-    ("Windows", "x86_64"): ("x86_64-pc-windows-msvc.exe", "75e11fa16445f560cb6b021521ddb89e89270d13b83089705d98776f58fd7915"),
-}
 _DFN_PAD_SECONDS = 0.1  # > model delay (30 ms) + one hop, so no speech is cut off at the end
-
-
-def _find_or_fetch_deep_filter():
-    """
-    Locate the deep-filter binary: $DEEP_FILTER_BIN, then `deep-filter` on PATH,
-    then deepfilternet/ in the repo. If none is found, download the official
-    release for this platform (checksum-verified) into deepfilternet/.
-    Returns the path, or None if unavailable.
-    """
-    env_bin = os.environ.get("DEEP_FILTER_BIN")
-    if env_bin:
-        if os.path.isfile(env_bin):
-            return env_bin
-        print(f"[DENOISE] DEEP_FILTER_BIN={env_bin!r} does not exist.")
-        return None
-    on_path = shutil.which("deep-filter")
-    if on_path:
-        return on_path
-
-    machine = platform.machine().lower()
-    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-    asset = _DEEP_FILTER_ASSETS.get((platform.system(), machine))
-    if asset is None:
-        print(f"[DENOISE] No DeepFilterNet binary for {platform.system()}/{machine}; "
-              "put `deep-filter` on PATH or set DEEP_FILTER_BIN.")
-        return None
-    target, sha256 = asset
-    local = os.path.join(_DEEP_FILTER_DIR, f"deep-filter-{_DEEP_FILTER_VERSION}-{target}")
-    if os.path.isfile(local):
-        return local
-
-    url = _DEEP_FILTER_URL.format(ver=_DEEP_FILTER_VERSION, target=target)
-    print(f"[DENOISE] Downloading DeepFilterNet binary (~30 MB, one time): {url}")
-    os.makedirs(_DEEP_FILTER_DIR, exist_ok=True)
-    part = local + ".part"
-    try:
-        h = hashlib.sha256()
-        with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as f:
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                h.update(chunk)
-                f.write(chunk)
-        if h.hexdigest() != sha256:
-            raise RuntimeError(f"checksum mismatch (got {h.hexdigest()})")
-        os.chmod(part, 0o755)
-        os.replace(part, local)
-    except Exception as e:
-        print(f"[DENOISE] DeepFilterNet download failed: {e}")
-        if os.path.exists(part):
-            try:
-                os.remove(part)
-            except Exception:
-                pass
-        return None
-    return local
 
 
 def _apply_deepfilternet_in_place(wav_output_path):
