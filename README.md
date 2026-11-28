@@ -10,7 +10,7 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 - **Whisper/faster-whisper validation**
 - **Voice conversion (VC) tab**
 - **Full-featured persistent UI with parallelism and artifact reduction**
-- **Optional audio denoising with pyrnnoise - removes most artifacts**
+- **Optional audio denoising - removes most artifacts** (fast RNNoise, or higher-quality DeepFilterNet3)
 
 ---
 
@@ -50,7 +50,7 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 | Dot-letter ("J.R.R.") correction          | ✔             | Yes          |
 | Lowercase & whitespace normalization      | ✔             | Yes          |
 | Auto-Editor post-processing               | ✔             | Yes          |
-| **pyrnnoise denoising (RNNoise)**         | ✔             | Yes          |
+| **Denoising (RNNoise / DeepFilterNet3)**  | ✔             | Yes          |
 | FFmpeg normalization (EBU/peak)           | ✔             | Yes          |
 | WAV/MP3/FLAC export                       | ✔             | Yes          |
 | Candidates per chunk, retries, fallback   | ✔             | Yes          |
@@ -115,11 +115,20 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 
 ## Audio Post-Processing
 
-- **pyrnnoise Denoising (RNNoise):**
+- **Denoising:**
   - Optional toggle for almost 100% artifact removal.
   - Runs **before** Auto-Editor and normalization.
-  - Uses the `denoise` CLI if available; otherwise falls back to the Python API.
-  - Temporary conversion to **48 kHz mono s16** for best compatibility; output is restored to original sample rate.
+  - Pick a backend in the **Denoise backend** dropdown: **RNNoise (fast)** (default) or **DeepFilterNet3 (higher quality, slower)**.
+- **RNNoise backend:**
+  - Uses ffmpeg's built-in `arnndn` filter with the bundled model `rnnoise_models/sh.rnnn` (from [GregorR/rnnoise-models](https://github.com/GregorR/rnnoise-models)); one ffmpeg call, roughly 15x faster than pyrnnoise.
+  - Falls back to the pyrnnoise Python API if your ffmpeg build lacks `arnndn` (ffmpeg 4.3+ includes it) or the model file is missing.
+  - Audio is processed at **48 kHz mono**; output is restored to the original sample rate.
+- **DeepFilterNet3 backend:**
+  - Uses the official standalone `deep-filter` binary from [DeepFilterNet v0.5.6](https://github.com/Rikorose/DeepFilterNet/releases/tag/v0.5.6) (the `deepfilternet` Python package doesn't support numpy 2 / Python 3.12+).
+  - On first use, the binary for your platform (~30 MB; Windows x64, macOS Intel/Apple Silicon, Linux x64/arm64) is downloaded into `deepfilternet/` and checked against a pinned SHA-256.
+  - To use your own copy instead, put `deep-filter` on your PATH or set the `DEEP_FILTER_BIN` environment variable to its path.
+  - Delay-compensated, so the output stays aligned with the input at the original length and sample rate.
+  - Falls back to RNNoise if the binary can't be found, downloaded, or run.
 - **Auto-Editor integration:**
   - Trims silences/stutters/artifacts after generation.
   - **Threshold** and **margin** are adjustable in UI.
@@ -203,7 +212,7 @@ Convert any voice to sound like another!
 ## Tips & Troubleshooting
 
 - **Background noise in output?**
-  - Enable **pyrnnoise denoising** in the UI to clean up artifacts.
+  - Enable **denoising** in the UI to clean up artifacts; try the **DeepFilterNet3** backend for higher quality.
   - Denoising runs before Auto-Editor and normalization for best results.
 - **Out of VRAM or slow?**
   - Lower parallel workers, pick a smaller/faster Whisper model, reduce candidates.

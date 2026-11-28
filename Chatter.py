@@ -65,6 +65,10 @@ import soundfile as sf
 import inspect, traceback
 from chatterbox.src.chatterbox.vc import ChatterboxVC
 import tempfile
+import shutil
+import platform
+import hashlib
+import urllib.request
 try:
     import pyrnnoise
     _PYRNNOISE_AVAILABLE = True
@@ -259,6 +263,7 @@ In the Land of Mordor where the Shadows lie.""",
         "normalize_lra_slider": 7,
         "sound_words_field": "",
         "use_pyrnnoise_checkbox": False,
+        "denoise_backend_dropdown": "RNNoise (fast)",
     }
         
 settings = load_settings()        
@@ -605,13 +610,245 @@ def normalize_with_ffmpeg(input_wav, output_wav, method="ebu", i=-24, tp=-2, lra
         raise ValueError("Unknown normalization method.")
     os.replace(output_wav, input_wav)
 
+# RNNoise model for ffmpeg's arnndn filter ("somnolent-hogwash" from
+# GregorR/rnnoise-models: speech signal, recording noise).
+_RNNOISE_MODEL_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "rnnoise_models", "sh.rnnn"
+)
+_ARNNDN_SUPPORTED = None  # cached result of _ffmpeg_has_arnndn()
+
+
+def _ffmpeg_has_arnndn():
+    """Return True if the ffmpeg on PATH was built with the arnndn filter (cached)."""
+    global _ARNNDN_SUPPORTED
+    if _ARNNDN_SUPPORTED is None:
+        try:
+            out = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-filters"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            # Lines look like: " TSC arnndn  A->A  Reduce noise from speech ..."
+            _ARNNDN_SUPPORTED = any(line.split()[1:2] == ["arnndn"] for line in out.splitlines())
+        except Exception:
+            _ARNNDN_SUPPORTED = False
+    return _ARNNDN_SUPPORTED
+
+
+def _apply_arnndn_in_place(wav_output_path):
+    """
+    Denoise wav_output_path with RNNoise via ffmpeg's built-in arnndn filter,
+    preserving the original path and sample rate. Much faster than pyrnnoise:
+    one ffmpeg call does the downmix, 48 kHz resample, denoise and resample back.
+    Returns False (without raising) if ffmpeg lacks arnndn or the model is missing.
+    """
+    if not os.path.isfile(_RNNOISE_MODEL_PATH):
+        print(f"[DENOISE] RNNoise model not found at {_RNNOISE_MODEL_PATH}; skipping arnndn.")
+        return False
+    if not _ffmpeg_has_arnndn():
+        print("[DENOISE] ffmpeg has no arnndn filter; skipping arnndn.")
+        return False
+
+    try:
+        original_sr = sf.info(wav_output_path).samplerate
+    except Exception:
+        original_sr = None
+
+    src = os.path.abspath(wav_output_path)
+    tmp = os.path.splitext(src)[0] + "_arnndn.wav"
+    model_dir, model_name = os.path.split(_RNNOISE_MODEL_PATH)
+    # ffmpeg runs from the model directory so the filter gets a bare filename;
+    # that avoids escaping drive colons/backslashes in a filtergraph on Windows.
+    af = f"aformat=channel_layouts=mono,aresample=48000,arnndn=m={model_name}"
+    if original_sr:
+        af += f",aresample={original_sr}"
+
+    print("[DENOISE] Running RNNoise (ffmpeg arnndn)…")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-af", af, tmp],
+            check=True, cwd=model_dir,
+        )
+        os.replace(tmp, src)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    print(f"[DENOISE] Denoised in-place: {wav_output_path}")
+    return True
+
+
+# --- DeepFilterNet3 (optional, higher-quality denoise backend) ---
+# Runs the official standalone `deep-filter` binary (DFN3 model built in). The
+# `deepfilternet` Python package isn't usable here: it pins numpy<2 and has no
+# wheels for Python 3.12+.
+DENOISE_BACKEND_RNNOISE = "RNNoise (fast)"
+DENOISE_BACKEND_DFN3 = "DeepFilterNet3 (higher quality, slower)"
+DENOISE_BACKENDS = [DENOISE_BACKEND_RNNOISE, DENOISE_BACKEND_DFN3]
+
+_DEEP_FILTER_VERSION = "0.5.6"
+_DEEP_FILTER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deepfilternet")
+_DEEP_FILTER_URL = "https://github.com/Rikorose/DeepFilterNet/releases/download/v{ver}/deep-filter-{ver}-{target}"
+# (platform.system(), normalized machine) -> (release target, SHA-256 of the v0.5.6 asset)
+_DEEP_FILTER_ASSETS = {
+    ("Linux", "x86_64"): ("x86_64-unknown-linux-musl", "70775e251eee44c0f2451a1e833326cf8bcbbe304d3e7cd12851e6fce72ef7da"),
+    ("Linux", "aarch64"): ("aarch64-unknown-linux-gnu", "14e02a1c0028f3ca0bdf83b62b3336e56ba0556894ef295a95e8573f06557166"),
+    ("Darwin", "x86_64"): ("x86_64-apple-darwin", "d3be84003acb7c23e738ad7f70a158ec779a8d233a82e7fa3e717d112eb5b50f"),
+    ("Darwin", "aarch64"): ("aarch64-apple-darwin", "4601e7f4e4c03e59a4c5b5000216ef3add3e808799cfccd95e14e83ea4611081"),
+    ("Windows", "x86_64"): ("x86_64-pc-windows-msvc.exe", "75e11fa16445f560cb6b021521ddb89e89270d13b83089705d98776f58fd7915"),
+}
+_DFN_PAD_SECONDS = 0.1  # > model delay (30 ms) + one hop, so no speech is cut off at the end
+
+
+def _find_or_fetch_deep_filter():
+    """
+    Locate the deep-filter binary: $DEEP_FILTER_BIN, then `deep-filter` on PATH,
+    then deepfilternet/ in the repo. If none is found, download the official
+    release for this platform (checksum-verified) into deepfilternet/.
+    Returns the path, or None if unavailable.
+    """
+    env_bin = os.environ.get("DEEP_FILTER_BIN")
+    if env_bin:
+        if os.path.isfile(env_bin):
+            return env_bin
+        print(f"[DENOISE] DEEP_FILTER_BIN={env_bin!r} does not exist.")
+        return None
+    on_path = shutil.which("deep-filter")
+    if on_path:
+        return on_path
+
+    machine = platform.machine().lower()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    asset = _DEEP_FILTER_ASSETS.get((platform.system(), machine))
+    if asset is None:
+        print(f"[DENOISE] No DeepFilterNet binary for {platform.system()}/{machine}; "
+              "put `deep-filter` on PATH or set DEEP_FILTER_BIN.")
+        return None
+    target, sha256 = asset
+    local = os.path.join(_DEEP_FILTER_DIR, f"deep-filter-{_DEEP_FILTER_VERSION}-{target}")
+    if os.path.isfile(local):
+        return local
+
+    url = _DEEP_FILTER_URL.format(ver=_DEEP_FILTER_VERSION, target=target)
+    print(f"[DENOISE] Downloading DeepFilterNet binary (~30 MB, one time): {url}")
+    os.makedirs(_DEEP_FILTER_DIR, exist_ok=True)
+    part = local + ".part"
+    try:
+        h = hashlib.sha256()
+        with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as f:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != sha256:
+            raise RuntimeError(f"checksum mismatch (got {h.hexdigest()})")
+        os.chmod(part, 0o755)
+        os.replace(part, local)
+    except Exception as e:
+        print(f"[DENOISE] DeepFilterNet download failed: {e}")
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except Exception:
+                pass
+        return None
+    return local
+
+
+def _apply_deepfilternet_in_place(wav_output_path):
+    """
+    Denoise wav_output_path with DeepFilterNet3, preserving path, sample rate
+    and exact length. Returns False if the binary is unavailable; raises on
+    processing errors.
+    """
+    exe = _find_or_fetch_deep_filter()
+    if not exe:
+        return False
+
+    info = sf.info(wav_output_path)
+    original_sr, original_frames = info.samplerate, info.frames
+    src = os.path.abspath(wav_output_path)
+    tmp_back = os.path.splitext(src)[0] + "_dfn.wav"
+
+    print("[DENOISE] Running DeepFilterNet3…")
+    with tempfile.TemporaryDirectory(prefix="dfn_") as td:
+        dfn_in = os.path.join(td, "in.wav")
+        out_dir = os.path.join(td, "out")
+        # 48 kHz mono s16 (the model's native rate), padded so the delay-compensated
+        # output still covers the whole input.
+        subprocess.run([
+            "ffmpeg", "-y", "-loglevel", "error", "-i", src,
+            "-af", f"aformat=channel_layouts=mono,aresample=48000,apad=pad_dur={_DFN_PAD_SECONDS}",
+            "-c:a", "pcm_s16le", dfn_in,
+        ], check=True)
+        # -D trims the model's STFT + lookahead delay so the output lines up with the input.
+        res = subprocess.run([exe, "-D", "-o", out_dir, dfn_in], capture_output=True, text=True)
+        dfn_out = os.path.join(out_dir, "in.wav")
+        if res.returncode != 0 or not os.path.isfile(dfn_out):
+            raise RuntimeError(f"deep-filter exited {res.returncode}: {(res.stderr or res.stdout).strip()[-500:]}")
+        try:
+            subprocess.run([
+                "ffmpeg", "-y", "-loglevel", "error", "-i", dfn_out,
+                "-af", f"aresample={original_sr},atrim=end_sample={original_frames}",
+                "-ac", "1", tmp_back,
+            ], check=True)
+            os.replace(tmp_back, src)
+        finally:
+            if os.path.exists(tmp_back):
+                try:
+                    os.remove(tmp_back)
+                except Exception:
+                    pass
+    print(f"[DENOISE] Denoised in-place: {wav_output_path}")
+    return True
+
+
+def _denoise_rnnoise_in_place(wav_output_path):
+    """
+    Denoise wav_output_path with RNNoise. Tries ffmpeg arnndn first and falls
+    back to pyrnnoise. Returns the name of the backend used, or None on failure.
+    """
+    try:
+        if _apply_arnndn_in_place(wav_output_path):
+            return "ffmpeg arnndn"
+    except Exception as e:
+        print(f"[DENOISE] ffmpeg arnndn failed: {e}")
+
+    if not _PYRNNOISE_AVAILABLE:
+        print("[DENOISE] pyrnnoise not installed; no fallback available.")
+        return None
+    print("[DENOISE] Falling back to pyrnnoise.")
+    if _apply_pyrnnoise_in_place(wav_output_path):
+        return "pyrnnoise"
+    return None
+
+
+def _denoise_in_place(wav_output_path, backend=DENOISE_BACKEND_RNNOISE):
+    """
+    Denoise wav_output_path with the chosen backend. DeepFilterNet3 falls back
+    to RNNoise if its binary is unavailable or fails. Returns the name of the
+    backend actually used, or None if denoising failed.
+    """
+    if backend == DENOISE_BACKEND_DFN3:
+        try:
+            if _apply_deepfilternet_in_place(wav_output_path):
+                return "DeepFilterNet3"
+        except Exception as e:
+            print(f"[DENOISE] DeepFilterNet3 failed: {e}")
+        print("[DENOISE] Falling back to RNNoise.")
+    return _denoise_rnnoise_in_place(wav_output_path)
+
+
 def _convert_to_pcm48k_mono(input_wav, output_wav, sr=48000):
     """
     Convert to 48kHz, mono, s16 PCM for RNNoise (pyrnnoise) best compatibility.
     """
     subprocess.run([
-        "ffmpeg", "-y", "-i", input_wav,
-        "-ac", "2", "-ar", str(sr), "-sample_fmt", "s16", output_wav
+        "ffmpeg", "-y", "-loglevel", "error", "-i", input_wav,
+        "-ac", "1", "-ar", str(sr), "-sample_fmt", "s16", output_wav
     ], check=True)
 
 
@@ -659,7 +896,7 @@ def _apply_pyrnnoise_in_place(wav_output_path):
         # Convert back to original sample rate (if known), keep mono
         if original_sr:
             subprocess.run([
-                "ffmpeg", "-y", "-i", tmp_dn, "-ar", str(original_sr), "-ac", "1", tmp_back
+                "ffmpeg", "-y", "-loglevel", "error", "-i", tmp_dn, "-ar", str(original_sr), "-ac", "1", tmp_back
             ], check=True)
             os.replace(tmp_back, wav_output_path)
         else:
@@ -1131,6 +1368,7 @@ def generate_batch_tts(
     sound_words_field: str = "",
     use_faster_whisper: bool = False,
     generate_separate_audio_files: bool = False,
+    denoise_backend: str = DENOISE_BACKEND_RNNOISE,
     tracker=None,
 ) -> list[str]:
     print(f"[DEBUG] Received audio_prompt_path_input: {audio_prompt_path_input!r}")
@@ -1157,6 +1395,7 @@ def generate_batch_tts(
             normalize_lra, num_candidates_per_chunk, max_attempts_per_candidate,
             bypass_whisper_checking, whisper_model_name, enable_parallel,
             num_parallel_workers, use_longest_transcript_on_fail, sound_words_field, use_faster_whisper,
+            denoise_backend=denoise_backend,
             tracker=tracker, output_paths=collected_outputs,
         )
 
@@ -1257,6 +1496,7 @@ def process_text_for_tts(
     use_longest_transcript_on_fail,
     sound_words_field,
     use_faster_whisper=False,
+    denoise_backend=DENOISE_BACKEND_RNNOISE,
     tracker=None,
     output_paths=None,
 ):
@@ -1565,16 +1805,14 @@ def process_text_for_tts(
         check_stop()
         if use_pyrnnoise:
             tracker.update(gen_index, validate_end, 1.0, 0, 4, "Post-processing: denoising")
-            if _PYRNNOISE_AVAILABLE:
-                try:
-                    if _apply_pyrnnoise_in_place(wav_output):
-                        print(f"\033[32m[DEBUG] Denoised with RNNoise before Auto-Editor: {wav_output}\033[0m")
-                    else:
-                        print(f"\033[33m[WARNING] RNNoise returned False; continuing without denoise.\033[0m")
-                except Exception as e:
-                    print(f"[ERROR] RNNoise failed: {e}")
-            else:
-                print("[WARNING] pyrnnoise not installed; skipping denoise.")
+            try:
+                backend = _denoise_in_place(wav_output, denoise_backend)
+                if backend:
+                    print(f"\033[32m[DEBUG] Denoised with RNNoise ({backend}) before Auto-Editor: {wav_output}\033[0m")
+                else:
+                    print(f"\033[33m[WARNING] RNNoise denoise unavailable or failed; continuing without denoise.\033[0m")
+            except Exception as e:
+                print(f"[ERROR] RNNoise failed: {e}")
                 
         check_stop()
         if use_auto_editor:
@@ -1676,6 +1914,7 @@ def process_text_for_tts(
             "seed_input": this_seed,
             "cfg_weight_slider": cfgw_input,
             "use_pyrnnoise_checkbox": use_pyrnnoise,
+            "denoise_backend_dropdown": denoise_backend,
             "use_auto_editor_checkbox": use_auto_editor,
             "threshold_slider": ae_threshold,
             "margin_slider": ae_margin,
@@ -1748,7 +1987,7 @@ whisper_model_map = {
 def apply_settings_json(settings_json):
     import json
     if not settings_json:
-        return [gr.update() for _ in range(36)]
+        return [gr.update() for _ in range(37)]
     try:
         with open(settings_json.name, "r", encoding="utf-8") as f:
             loaded = json.load(f)
@@ -1789,7 +2028,11 @@ def apply_settings_json(settings_json):
         if isinstance(nm, (int, float)) or nm not in {"ebu", "peak"}:
             nm = "ebu"
 
-        # --- CRITICAL: return values in EXACT outputs order (36) ---
+        db = loaded.get("denoise_backend_dropdown", DENOISE_BACKEND_RNNOISE)
+        if db not in DENOISE_BACKENDS:
+            db = DENOISE_BACKEND_RNNOISE
+
+        # --- CRITICAL: return values in EXACT outputs order (37) ---
         return [
             loaded.get("text_input", ""),                              # 0
             None,                                                      # 1 text_file_input (cannot load)
@@ -1827,10 +2070,11 @@ def apply_settings_json(settings_json):
             _float(loaded.get("normalize_tp_slider", -2), -2),         # 33
             _float(loaded.get("normalize_lra_slider", 7), 7),          # 34
             loaded.get("sound_words_field", ""),                       # 35
+            db,                                                        # 36 denoise_backend_dropdown
         ]
     except Exception as e:
         print(f"[ERROR] Failed to load settings JSON: {e}")
-        return [gr.update() for _ in range(36)]
+        return [gr.update() for _ in range(37)]
 
 
 
@@ -1930,8 +2174,14 @@ def main(server_name=None, server_port=None, share=False):
                         )
                         
                         use_pyrnnoise_checkbox = gr.Checkbox(
-                            label="Denoise with RNNoise (pyrnnoise) before Auto-Editor",
+                            label="Denoise before Auto-Editor",
                             value=settings["use_pyrnnoise_checkbox"]
+                        )
+                        denoise_backend_dropdown = gr.Dropdown(
+                            choices=DENOISE_BACKENDS,
+                            value=settings["denoise_backend_dropdown"] if settings["denoise_backend_dropdown"] in DENOISE_BACKENDS else DENOISE_BACKEND_RNNOISE,
+                            label="Denoise backend",
+                            info="DeepFilterNet3 downloads a ~30 MB binary on first use and falls back to RNNoise if unavailable.",
                         )
 
                         use_auto_editor_checkbox = gr.Checkbox(label="Post-process with Auto-Editor", value=settings["use_auto_editor_checkbox"])
@@ -2001,6 +2251,7 @@ def main(server_name=None, server_port=None, share=False):
                                 normalize_tp_slider,                 # 33
                                 normalize_lra_slider,                # 34
                                 sound_words_field,                   # 35
+                                denoise_backend_dropdown,            # 36
                             ]
                         )
 
@@ -2048,6 +2299,7 @@ def main(server_name=None, server_port=None, share=False):
                     "sound_words_field",
                     "use_faster_whisper_checkbox",
                     "separate_files_checkbox",
+                    "denoise_backend_dropdown",
                 ]
                 if len(keys) != len(vals):
                     raise ValueError(f"[SETTINGS ERROR] collect_ui_settings: Number of values ({len(vals)}) does not match keys ({len(keys)})!")
@@ -2104,7 +2356,8 @@ def main(server_name=None, server_port=None, share=False):
                     use_longest_transcript_on_fail_checkbox, #32
                     sound_words_field,            #33
                     use_faster_whisper_checkbox,  #34
-                    separate_files_checkbox       #35
+                    separate_files_checkbox,      #35
+                    denoise_backend_dropdown,     #36
                 ],
                 outputs=[output_audio, audio_dropdown, audio_preview, status_box],
             )
