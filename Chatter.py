@@ -605,13 +605,102 @@ def normalize_with_ffmpeg(input_wav, output_wav, method="ebu", i=-24, tp=-2, lra
         raise ValueError("Unknown normalization method.")
     os.replace(output_wav, input_wav)
 
+# RNNoise model for ffmpeg's arnndn filter ("somnolent-hogwash" from
+# GregorR/rnnoise-models: speech signal, recording noise).
+_RNNOISE_MODEL_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "rnnoise_models", "sh.rnnn"
+)
+_ARNNDN_SUPPORTED = None  # cached result of _ffmpeg_has_arnndn()
+
+
+def _ffmpeg_has_arnndn():
+    """Return True if the ffmpeg on PATH was built with the arnndn filter (cached)."""
+    global _ARNNDN_SUPPORTED
+    if _ARNNDN_SUPPORTED is None:
+        try:
+            out = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-filters"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            # Lines look like: " TSC arnndn  A->A  Reduce noise from speech ..."
+            _ARNNDN_SUPPORTED = any(line.split()[1:2] == ["arnndn"] for line in out.splitlines())
+        except Exception:
+            _ARNNDN_SUPPORTED = False
+    return _ARNNDN_SUPPORTED
+
+
+def _apply_arnndn_in_place(wav_output_path):
+    """
+    Denoise wav_output_path with RNNoise via ffmpeg's built-in arnndn filter,
+    preserving the original path and sample rate. Much faster than pyrnnoise:
+    one ffmpeg call does the downmix, 48 kHz resample, denoise and resample back.
+    Returns False (without raising) if ffmpeg lacks arnndn or the model is missing.
+    """
+    if not os.path.isfile(_RNNOISE_MODEL_PATH):
+        print(f"[DENOISE] RNNoise model not found at {_RNNOISE_MODEL_PATH}; skipping arnndn.")
+        return False
+    if not _ffmpeg_has_arnndn():
+        print("[DENOISE] ffmpeg has no arnndn filter; skipping arnndn.")
+        return False
+
+    try:
+        original_sr = sf.info(wav_output_path).samplerate
+    except Exception:
+        original_sr = None
+
+    src = os.path.abspath(wav_output_path)
+    tmp = os.path.splitext(src)[0] + "_arnndn.wav"
+    model_dir, model_name = os.path.split(_RNNOISE_MODEL_PATH)
+    # ffmpeg runs from the model directory so the filter gets a bare filename;
+    # that avoids escaping drive colons/backslashes in a filtergraph on Windows.
+    af = f"aformat=channel_layouts=mono,aresample=48000,arnndn=m={model_name}"
+    if original_sr:
+        af += f",aresample={original_sr}"
+
+    print("[DENOISE] Running RNNoise (ffmpeg arnndn)…")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-af", af, tmp],
+            check=True, cwd=model_dir,
+        )
+        os.replace(tmp, src)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    print(f"[DENOISE] Denoised in-place: {wav_output_path}")
+    return True
+
+
+def _denoise_in_place(wav_output_path):
+    """
+    Denoise wav_output_path with RNNoise. Tries ffmpeg arnndn first and falls
+    back to pyrnnoise. Returns the name of the backend used, or None on failure.
+    """
+    try:
+        if _apply_arnndn_in_place(wav_output_path):
+            return "ffmpeg arnndn"
+    except Exception as e:
+        print(f"[DENOISE] ffmpeg arnndn failed: {e}")
+
+    if not _PYRNNOISE_AVAILABLE:
+        print("[DENOISE] pyrnnoise not installed; no fallback available.")
+        return None
+    print("[DENOISE] Falling back to pyrnnoise.")
+    if _apply_pyrnnoise_in_place(wav_output_path):
+        return "pyrnnoise"
+    return None
+
+
 def _convert_to_pcm48k_mono(input_wav, output_wav, sr=48000):
     """
     Convert to 48kHz, mono, s16 PCM for RNNoise (pyrnnoise) best compatibility.
     """
     subprocess.run([
-        "ffmpeg", "-y", "-i", input_wav,
-        "-ac", "2", "-ar", str(sr), "-sample_fmt", "s16", output_wav
+        "ffmpeg", "-y", "-loglevel", "error", "-i", input_wav,
+        "-ac", "1", "-ar", str(sr), "-sample_fmt", "s16", output_wav
     ], check=True)
 
 
@@ -659,7 +748,7 @@ def _apply_pyrnnoise_in_place(wav_output_path):
         # Convert back to original sample rate (if known), keep mono
         if original_sr:
             subprocess.run([
-                "ffmpeg", "-y", "-i", tmp_dn, "-ar", str(original_sr), "-ac", "1", tmp_back
+                "ffmpeg", "-y", "-loglevel", "error", "-i", tmp_dn, "-ar", str(original_sr), "-ac", "1", tmp_back
             ], check=True)
             os.replace(tmp_back, wav_output_path)
         else:
@@ -1565,16 +1654,14 @@ def process_text_for_tts(
         check_stop()
         if use_pyrnnoise:
             tracker.update(gen_index, validate_end, 1.0, 0, 4, "Post-processing: denoising")
-            if _PYRNNOISE_AVAILABLE:
-                try:
-                    if _apply_pyrnnoise_in_place(wav_output):
-                        print(f"\033[32m[DEBUG] Denoised with RNNoise before Auto-Editor: {wav_output}\033[0m")
-                    else:
-                        print(f"\033[33m[WARNING] RNNoise returned False; continuing without denoise.\033[0m")
-                except Exception as e:
-                    print(f"[ERROR] RNNoise failed: {e}")
-            else:
-                print("[WARNING] pyrnnoise not installed; skipping denoise.")
+            try:
+                backend = _denoise_in_place(wav_output)
+                if backend:
+                    print(f"\033[32m[DEBUG] Denoised with RNNoise ({backend}) before Auto-Editor: {wav_output}\033[0m")
+                else:
+                    print(f"\033[33m[WARNING] RNNoise denoise unavailable or failed; continuing without denoise.\033[0m")
+            except Exception as e:
+                print(f"[ERROR] RNNoise failed: {e}")
                 
         check_stop()
         if use_auto_editor:
@@ -1930,7 +2017,7 @@ def main(server_name=None, server_port=None, share=False):
                         )
                         
                         use_pyrnnoise_checkbox = gr.Checkbox(
-                            label="Denoise with RNNoise (pyrnnoise) before Auto-Editor",
+                            label="Denoise with RNNoise before Auto-Editor (ffmpeg arnndn, pyrnnoise fallback)",
                             value=settings["use_pyrnnoise_checkbox"]
                         )
 

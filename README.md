@@ -10,7 +10,7 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 - **Whisper/faster-whisper validation**
 - **Voice conversion (VC) tab**
 - **Full-featured persistent UI with parallelism and artifact reduction**
-- **Optional audio denoising with pyrnnoise - removes most artifacts**
+- **Optional RNNoise audio denoising (ffmpeg arnndn, pyrnnoise fallback) - removes most artifacts**
 
 ---
 
@@ -50,7 +50,7 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 | Dot-letter ("J.R.R.") correction          | ✔             | Yes          |
 | Lowercase & whitespace normalization      | ✔             | Yes          |
 | Auto-Editor post-processing               | ✔             | Yes          |
-| **pyrnnoise denoising (RNNoise)**         | ✔             | Yes          |
+| **RNNoise denoising (arnndn/pyrnnoise)**  | ✔             | Yes          |
 | FFmpeg normalization (EBU/peak)           | ✔             | Yes          |
 | WAV/MP3/FLAC export                       | ✔             | Yes          |
 | Candidates per chunk, retries, fallback   | ✔             | Yes          |
@@ -115,11 +115,12 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 
 ## Audio Post-Processing
 
-- **pyrnnoise Denoising (RNNoise):**
+- **RNNoise Denoising:**
   - Optional toggle for almost 100% artifact removal.
   - Runs **before** Auto-Editor and normalization.
-  - Uses the `denoise` CLI if available; otherwise falls back to the Python API.
-  - Temporary conversion to **48 kHz mono s16** for best compatibility; output is restored to original sample rate.
+  - Uses ffmpeg's built-in `arnndn` filter with the bundled model `rnnoise_models/sh.rnnn` (from [GregorR/rnnoise-models](https://github.com/GregorR/rnnoise-models)); one ffmpeg call, roughly 15x faster than pyrnnoise.
+  - Falls back to the pyrnnoise Python API if your ffmpeg build lacks `arnndn` (ffmpeg 4.3+ includes it) or the model file is missing.
+  - Audio is processed at **48 kHz mono**; output is restored to the original sample rate.
 - **Auto-Editor integration:**
   - Trims silences/stutters/artifacts after generation.
   - **Threshold** and **margin** are adjustable in UI.
@@ -203,7 +204,7 @@ Convert any voice to sound like another!
 ## Tips & Troubleshooting
 
 - **Background noise in output?**
-  - Enable **pyrnnoise denoising** in the UI to clean up artifacts.
+  - Enable **RNNoise denoising** in the UI to clean up artifacts.
   - Denoising runs before Auto-Editor and normalization for best results.
 - **Out of VRAM or slow?**
   - Lower parallel workers, pick a smaller/faster Whisper model, reduce candidates.
