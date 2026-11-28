@@ -234,7 +234,7 @@ The Launch cell prints the pod's `https://<pod-id>-7860.proxy.runpod.net` link. 
 
 ### Run locally
 
-Requires **Python 3.10.x** and **[FFmpeg](https://ffmpeg.org/download.html)** (on PATH).
+Requires **Python 3.12+** and **[FFmpeg](https://ffmpeg.org/download.html)** (on PATH).
 
 Clone the repo:
 ```bash
