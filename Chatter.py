@@ -6,6 +6,7 @@ import re
 import datetime
 import torchaudio
 import gradio as gr
+from starlette.middleware import Middleware
 import spaces
 import subprocess
 from pydub import AudioSegment
@@ -1835,6 +1836,40 @@ def apply_settings_json(settings_json):
 
 
 
+class NoBufferEventStreams:
+    """ASGI middleware: ask reverse proxies not to buffer Gradio's server-sent events.
+
+    Gradio streams progress updates over text/event-stream. Proxies in front of the
+    app (RunPod's port proxy, nginx, Cloudflare tunnels) may hold that stream until
+    it ends, so the progress bar stays empty until the job finishes. These headers
+    tell them to pass each event through as it is sent.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                names = {k.lower() for k, _ in headers}
+                is_event_stream = any(
+                    k.lower() == b"content-type" and v.startswith(b"text/event-stream") for k, v in headers
+                )
+                if is_event_stream:
+                    if b"cache-control" not in names:
+                        headers.append((b"cache-control", b"no-cache, no-transform"))
+                    if b"x-accel-buffering" not in names:
+                        headers.append((b"x-accel-buffering", b"no"))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        return await self.app(scope, receive, send_with_headers)
+
+
 def main(server_name=None, server_port=None, share=False):
     with gr.Blocks() as demo:
         gr.Markdown("# 🎧 Chatterbox TTS Extended")
@@ -2345,6 +2380,7 @@ def main(server_name=None, server_port=None, share=False):
             server_port=server_port,
             share=share,
             allowed_paths=[os.path.abspath("output"), os.path.realpath("output")],
+            app_kwargs={"middleware": [Middleware(NoBufferEventStreams)]},
         )
 
 if __name__ == "__main__":
