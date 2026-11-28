@@ -1,6 +1,6 @@
 # 🚀 Chatterbox-TTS-Extended — All Features & Technical Explanations
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enoky/Chatterbox-TTS-Extended/blob/main/Chatterbox_TTS_Extended_Colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enoky/Chatterbox-TTS-Extended/blob/main/Chatterbox_TTS_Extended_Colab.ipynb) [![Run on RunPod](https://img.shields.io/badge/Run_on-RunPod-673AB7)](#run-on-runpod)
 
 Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and batch speech synthesis, voice conversion, and artifact-reduced audio generation. It is based on [Chatterbox-TTS](https://github.com/resemble-ai/chatterbox), but adds:
 
