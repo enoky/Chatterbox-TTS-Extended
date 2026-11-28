@@ -220,7 +220,7 @@ Convert any voice to sound like another!
 
 ### Run free on Google Colab
 
-No local GPU? Click the **Open in Colab** badge at the top of this page, switch the runtime to a **T4 GPU**, and run the cells in order. The Launch cell shows a Colab link to the full UI, plus a public `gradio.live` link when Gradio's share servers accept the connection (they sometimes refuse Colab with `Could not create share link`; the Colab link still works). Outputs can be saved to Google Drive or downloaded as a zip.
+No local GPU? Click the **Open in Colab** badge at the top of this page, switch the runtime to a **T4 GPU**, and run the cells in order. The Launch cell prints a public `trycloudflare.com` link (a free Cloudflare quick tunnel, since Gradio's `gradio.live` share servers often refuse Colab) and also embeds the UI in the notebook. Outputs can be saved to Google Drive or downloaded as a zip.
 
 ### Run locally
 
