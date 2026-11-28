@@ -238,7 +238,7 @@ Requires **Python 3.12+** and **[FFmpeg](https://ffmpeg.org/download.html)** (on
 
 Clone the repo:
 ```bash
-git clone https://github.com/petermg/Chatterbox-TTS-Extended
+git clone https://github.com/enoky/Chatterbox-TTS-Extended.git
 ```
 
 Install requirements:
