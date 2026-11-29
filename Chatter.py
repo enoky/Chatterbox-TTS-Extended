@@ -1,7 +1,23 @@
+import os
+import sys
+
+# Console progress output ([PROGRESS] lines, tqdm bars, model-download bars, auto-editor's bar)
+# redraws in place in a terminal, but a Jupyter cell prints every refresh as a new line and floods.
+# The notebook launchers pass --no-console-progress; running inside a Jupyter kernel turns it off
+# too. The web UI's progress bar is unaffected. The env vars must be set before tqdm and
+# huggingface_hub are imported, since both read them at import time.
+CONSOLE_PROGRESS = not (
+    "--no-console-progress" in sys.argv[1:]
+    or os.environ.get("CHATTERBOX_CONSOLE_PROGRESS", "").strip().lower() in ("0", "false", "no", "off")
+    or "ipykernel" in sys.modules
+)
+if not CONSOLE_PROGRESS:
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
 import random
 import numpy as np
 import torch
-import os
 import re
 import datetime
 import torchaudio
@@ -1052,7 +1068,8 @@ class ProgressTracker:
             timing += f", ~{_fmt_secs(elapsed / self.overall - elapsed)} left"
         if self.progress is not None:
             self.progress(self.overall, desc=f"{desc} ({timing})")
-        print(f"\033[36m[PROGRESS] {self.overall * 100:5.1f}% {desc} ({timing})\033[0m")
+        if CONSOLE_PROGRESS:
+            print(f"\033[36m[PROGRESS] {self.overall * 100:5.1f}% {desc} ({timing})\033[0m")
 
 
 def process_one_chunk(
@@ -1767,6 +1784,7 @@ def process_text_for_tts(
                     "--edit", f"audio:threshold={ae_threshold}",
                     "--margin", f"{ae_margin}s",
                     "--no-open",  # don't launch the default media player
+                    *([] if CONSOLE_PROGRESS else ["--progress", "none"]),
                     stereo_input,
                     "-o", cleaned_output
                 ]
@@ -2572,6 +2590,9 @@ if __name__ == "__main__":
     parser.add_argument("--share", action="store_true", help="Enable Gradio share link")
     parser.add_argument("--public", action="store_true",
                         help="Shortcut for --host 0.0.0.0 (bind all interfaces)")
+    parser.add_argument("--no-console-progress", action="store_true",
+                        help="Print no progress updates to the console (for Jupyter notebooks); "
+                             "the web UI still shows progress")
 
     args = parser.parse_args()
 
