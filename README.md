@@ -50,6 +50,7 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 | Dot-letter ("J.R.R.") correction          | ✔             | Yes          |
 | Lowercase & whitespace normalization      | ✔             | Yes          |
 | Auto-Editor post-processing               | ✔             | Yes          |
+| Sentence & paragraph pauses               | ✔             | Yes          |
 | **Denoising (RNNoise / DeepFilterNet3)**  | ✔             | Yes          |
 | FFmpeg normalization (EBU/peak)           | ✔             | Yes          |
 | WAV/MP3/FLAC export                       | ✔             | Yes          |
@@ -133,6 +134,12 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
   - Trims silences/stutters/artifacts after generation.
   - **Threshold** and **margin** are adjustable in UI.
   - **Option to keep original WAV** before cleanup.
+- **Pauses between sentences and paragraphs:**
+  - **Pause Between Sentences** sets the silence between generated chunks; **Pause Between Paragraphs** sets the silence where a paragraph ends. Paragraphs are separated by a blank line.
+  - `0` (the default) leaves the natural pause, as before. For a boundary set above `0`, the silence at the ends of the two chunks is trimmed and exactly that much silence is inserted, so pauses are consistent.
+  - The sentence pause applies between chunks. Sentences that batching or smart-append put in the same chunk keep the model's natural pause; turn both off for a set pause after every sentence.
+  - While a paragraph pause is set, chunks never span two paragraphs, so a very short paragraph (such as a heading) is generated as its own chunk.
+  - While either pause is set, denoising and Auto-Editor run on each chunk before the pauses are inserted, so Auto-Editor doesn't cut them back down to its margin.
 - **FFmpeg normalization:**
   - **EBU R128:** Target loudness, true peak, dynamic range.
   - **Peak:** Quick normalization to prevent clipping.
@@ -220,6 +227,8 @@ Convert any voice to sound like another!
   - Increase candidates/retries, adjust Auto-Editor threshold/margin, refine sound word replacements.
 - **Choppy audio?**
   - Increase Auto-Editor margin; lower threshold.
+- **Sentences or paragraphs run together?**
+  - Set **Pause Between Sentences** and/or **Pause Between Paragraphs**; separate paragraphs in your text with a blank line.
 - **Reproducibility**
   - Set a fixed random seed.
 
