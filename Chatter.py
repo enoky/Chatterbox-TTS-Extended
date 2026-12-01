@@ -270,6 +270,8 @@ In the Land of Mordor where the Shadows lie.""",
         "keep_original_checkbox": False,
         "threshold_slider": 0.06,
         "margin_slider": 0.2,
+        "sentence_gap_slider": 0.0,
+        "paragraph_gap_slider": 0.0,
         "normalize_audio_checkbox": False,
         "normalize_method_dropdown": "ebu",
         "normalize_level_slider": -24,
@@ -471,6 +473,10 @@ def split_into_sentences(text):
     # NLTK's Punkt tokenizer handles abbreviations and common English quirks
     return sent_tokenize(text)
 
+def split_into_paragraphs(text):
+    """Split text into paragraphs at blank lines (two or more line breaks)."""
+    return [p for p in (part.strip() for part in re.split(r'\n\s*\n', text)) if p]
+
 def split_long_sentence(sentence, max_len=300, seps=None):
     """
     Recursively split a sentence into chunks of <= max_len using a sequence of separators.
@@ -599,6 +605,113 @@ def smart_append_short_sentences(sentences, max_chars=300):
                 new_groups.append(current)
                 i += 1
     return new_groups
+
+def enforce_min_chunk_length(chunks, min_len=20, max_len=300):
+    out = []
+    i = 0
+    while i < len(chunks):
+        current = chunks[i].strip()
+        if len(current) >= min_len or i == len(chunks) - 1:
+            out.append(current)
+            i += 1
+        else:
+            # Try to merge with the next chunk if possible
+            if i + 1 < len(chunks):
+                merged = current + " " + chunks[i + 1]
+                if len(merged) <= max_len:
+                    out.append(merged)
+                    i += 2
+                else:
+                    out.append(current)
+                    i += 1
+            else:
+                out.append(current)
+                i += 1
+    return out
+
+def group_into_chunks(sentences, enable_batching, smart_batch_short_sentences):
+    """Turn a list of sentences into the text chunks that are generated one by one."""
+    if enable_batching:
+        groups = group_sentences(sentences, max_chars=300)
+        if smart_batch_short_sentences:
+            groups = enforce_min_chunk_length(groups)
+        return groups
+    if smart_batch_short_sentences:
+        return enforce_min_chunk_length(smart_append_short_sentences(sentences))
+    return sentences
+
+# ---- Pauses between chunks and paragraphs ----
+GAP_TRIM_THRESHOLD_DB = -45.0   # frames quieter than this (dBFS RMS) count as silence at chunk edges
+GAP_TRIM_PAD_SECONDS = 0.03     # audio kept past the last/first audible frame, so word endings aren't clipped
+GAP_TRIM_FRAME_SECONDS = 0.01
+
+def boundary_gaps(chunk_indices, paragraph_ends, sentence_gap, paragraph_gap):
+    """
+    Pause (seconds) to put between each pair of consecutive chunks in chunk_indices
+    (the chunks that produced audio, in order). A boundary gets the paragraph pause
+    if any chunk from the earlier one up to (not including) the later one ends a
+    paragraph, so a paragraph break isn't lost when a chunk produced no audio.
+    0 means "leave the natural pause".
+    """
+    gaps = []
+    for a, b in zip(chunk_indices, chunk_indices[1:]):
+        crosses_paragraph = any(paragraph_ends[i] for i in range(a, b))
+        gaps.append(paragraph_gap if crosses_paragraph else sentence_gap)
+    return gaps
+
+def _audible_bounds(wav, sr, threshold_db=GAP_TRIM_THRESHOLD_DB):
+    """Return (first, last) sample bounds of the audible part of a 1-D wav, or None if silent."""
+    frame = max(1, int(sr * GAP_TRIM_FRAME_SECONDS))
+    n_frames = len(wav) // frame
+    if n_frames == 0:
+        return None
+    frames = wav[:n_frames * frame].reshape(n_frames, frame)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    loud = np.nonzero(rms > 10 ** (threshold_db / 20))[0]
+    if loud.size == 0:
+        return None
+    return loud[0] * frame, min(len(wav), (loud[-1] + 1) * frame)
+
+def trim_chunk_edges(wav, sr, trim_start, trim_end):
+    """
+    Remove leading and/or trailing silence from a 1-D wav, keeping a short pad
+    and a fade so the cut is inaudible. A silent wav is returned unchanged.
+    """
+    if not (trim_start or trim_end):
+        return wav
+    bounds = _audible_bounds(wav, sr)
+    if bounds is None:
+        return wav
+    pad = int(sr * GAP_TRIM_PAD_SECONDS)
+    start = max(0, bounds[0] - pad) if trim_start else 0
+    end = min(len(wav), bounds[1] + pad) if trim_end else len(wav)
+    out = np.array(wav[start:end], dtype=np.float32, copy=True)
+    fade = min(pad, len(out) // 2)
+    if fade > 0:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        if trim_start and start > 0:
+            out[:fade] *= ramp
+        if trim_end and end < len(wav):
+            out[-fade:] *= ramp[::-1]
+    return out
+
+def join_with_gaps(wavs, gaps, sr):
+    """
+    Concatenate 1-D wavs. gaps[i] is the pause in seconds between wavs[i] and
+    wavs[i+1]: > 0 trims the silence at both sides of that boundary and inserts
+    exactly that much silence; 0 joins the chunks as they are.
+    """
+    assert len(gaps) == max(0, len(wavs) - 1)
+    pieces = []
+    for i, wav in enumerate(wavs):
+        trim_start = i > 0 and gaps[i - 1] > 0
+        trim_end = i < len(gaps) and gaps[i] > 0
+        pieces.append(trim_chunk_edges(np.asarray(wav, dtype=np.float32), sr, trim_start, trim_end))
+        if i < len(gaps) and gaps[i] > 0:
+            pieces.append(np.zeros(int(round(gaps[i] * sr)), dtype=np.float32))
+    if not pieces:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(pieces)
 
 def normalize_with_ffmpeg(input_wav, output_wav, method="ebu", i=-24, tp=-2, lra=7):
     if method == "ebu":
@@ -860,6 +973,77 @@ def _apply_pyrnnoise_in_place(wav_output_path):
                     os.remove(p)
             except Exception:
                 pass
+
+
+def _auto_editor_file(src, dst, threshold, margin):
+    """
+    Trim silences in src with auto-editor and write the mono result to dst
+    (dst may be src). Raises on failure.
+    """
+    base = os.path.splitext(os.path.abspath(dst))[0]
+    stereo_input = base + "_ae_stereo.wav"
+    cleaned_output = base + "_cleaned.wav"
+    try:
+        # auto-editor 29.x renders mono WAVs at double speed padded with silence,
+        # so feed it a stereo copy and downmix the result back to mono.
+        subprocess.run([
+            "ffmpeg", "-y", "-loglevel", "error", "-i", src, "-ac", "2", stereo_input
+        ], check=True)
+        subprocess.run([
+            "auto-editor",
+            "--edit", f"audio:threshold={threshold}",
+            "--margin", f"{margin}s",
+            "--no-open",  # don't launch the default media player
+            *([] if CONSOLE_PROGRESS else ["--progress", "none"]),
+            stereo_input,
+            "-o", cleaned_output
+        ], check=True)
+        if not os.path.exists(cleaned_output):
+            raise RuntimeError("auto-editor produced no output file")
+        subprocess.run([
+            "ffmpeg", "-y", "-loglevel", "error", "-i", cleaned_output, "-ac", "1", dst
+        ], check=True)
+    finally:
+        for p in [stereo_input, cleaned_output]:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+
+def postprocess_chunk_for_gaps(chunk_path, work_path, use_denoise, denoise_backend,
+                               use_auto_editor, ae_threshold, ae_margin, keep_pre_ae=False):
+    """
+    Denoise and Auto-Editor one chunk on its own, for when pauses are inserted
+    between chunks afterwards (run on the joined file, Auto-Editor would cut the
+    inserted pauses back down to its margin). Returns (pre_ae, final) as 1-D
+    float32 arrays; pre_ae is None unless keep_pre_ae and Auto-Editor ran.
+    A failing step is logged and skipped.
+    """
+    shutil.copyfile(chunk_path, work_path)
+    try:
+        if use_denoise:
+            try:
+                if not _denoise_in_place(work_path, denoise_backend):
+                    print(f"\033[33m[WARNING] Denoise unavailable or failed for {chunk_path}; continuing without it.\033[0m")
+            except Exception as e:
+                print(f"[ERROR] Denoise failed for {chunk_path}: {e}")
+        pre_ae = None
+        if use_auto_editor:
+            if keep_pre_ae:
+                pre_ae = load_wav(work_path)[0][0].numpy()
+            try:
+                _auto_editor_file(work_path, work_path, ae_threshold, ae_margin)
+            except Exception as e:
+                print(f"[ERROR] Auto-editor failed for {chunk_path}: {e}")
+        return pre_ae, load_wav(work_path)[0][0].numpy()
+    finally:
+        try:
+            if os.path.exists(work_path):
+                os.remove(work_path)
+        except Exception:
+            pass
 
 
 def get_wav_duration(path):
@@ -1315,6 +1499,8 @@ def generate_batch_tts(
     use_faster_whisper: bool = False,
     generate_separate_audio_files: bool = False,
     denoise_backend: str = DENOISE_BACKEND_RNNOISE,
+    sentence_gap: float = 0.0,
+    paragraph_gap: float = 0.0,
     tracker=None,
 ) -> list[str]:
     print(f"[DEBUG] Received audio_prompt_path_input: {audio_prompt_path_input!r}")
@@ -1342,6 +1528,7 @@ def generate_batch_tts(
             bypass_whisper_checking, whisper_model_name, enable_parallel,
             num_parallel_workers, use_longest_transcript_on_fail, sound_words_field, use_faster_whisper,
             denoise_backend=denoise_backend,
+            sentence_gap=sentence_gap, paragraph_gap=paragraph_gap,
             tracker=tracker, output_paths=collected_outputs,
         )
 
@@ -1443,75 +1630,63 @@ def process_text_for_tts(
     sound_words_field,
     use_faster_whisper=False,
     denoise_backend=DENOISE_BACKEND_RNNOISE,
+    sentence_gap=0.0,
+    paragraph_gap=0.0,
     tracker=None,
     output_paths=None,
 ):
 
-    
+
 
     model = get_or_load_model()
     whisper_model = None
     if not text or len(text.strip()) == 0:
         raise ValueError("No text provided.")
-    
-    # ---- NEW: Apply sound word removals/replacements ----
+
+    sentence_gap = max(0.0, float(sentence_gap or 0))
+    paragraph_gap = max(0.0, float(paragraph_gap or 0))
+    use_gaps = sentence_gap > 0 or paragraph_gap > 0
+
+    sound_words = []
     if sound_words_field and sound_words_field.strip():
         sound_words = parse_sound_word_field(sound_words_field)
+
+    def clean_text(t):
         if sound_words:
-            text = smart_remove_sound_words(text, sound_words)
-
-    if to_lowercase:
-        text = text.lower()
-    if normalize_spacing:
-        text = normalize_whitespace(text)
-    if fix_dot_letters:
-        text = replace_letter_period_sequences(text)
-    if remove_reference_numbers:
-        text = remove_inline_reference_numbers(text)
-
-    print("[DEBUG] After reference number removal:", repr(text))  # <--- ADD THIS LINE HERE
+            t = smart_remove_sound_words(t, sound_words)
+        if to_lowercase:
+            t = t.lower()
+        if normalize_spacing:
+            t = normalize_whitespace(t)
+        if fix_dot_letters:
+            t = replace_letter_period_sequences(t)
+        if remove_reference_numbers:
+            t = remove_inline_reference_numbers(t)
+        return t
 
     os.makedirs("temp", exist_ok=True)
     os.makedirs("output", exist_ok=True)
     for f in os.listdir("temp"):
         os.remove(os.path.join("temp", f))
 
-    sentences = split_into_sentences(text)
-    print(f"\033[32m[DEBUG] Split text into {len(sentences)} sentences.\033[0m")
-
-    def enforce_min_chunk_length(chunks, min_len=20, max_len=300):
-        out = []
-        i = 0
-        while i < len(chunks):
-            current = chunks[i].strip()
-            if len(current) >= min_len or i == len(chunks) - 1:
-                out.append(current)
-                i += 1
-            else:
-                # Try to merge with the next chunk if possible
-                if i + 1 < len(chunks):
-                    merged = current + " " + chunks[i + 1]
-                    if len(merged) <= max_len:
-                        out.append(merged)
-                        i += 2
-                    else:
-                        out.append(current)
-                        i += 1
-                else:
-                    out.append(current)
-                    i += 1
-        return out
-
-    sentence_groups = None
-    if enable_batching:
-        sentence_groups = group_sentences(sentences, max_chars=300)
-        if smart_batch_short_sentences:  # NEW: now works as post-processing!
-            sentence_groups = enforce_min_chunk_length(sentence_groups)
-    elif smart_batch_short_sentences:
-        sentence_groups = smart_append_short_sentences(sentences)
-        sentence_groups = enforce_min_chunk_length(sentence_groups)
-    else:
-        sentence_groups = sentences
+    # A paragraph pause needs to know where paragraphs end, so the text is split at
+    # blank lines first and chunks never span two paragraphs. Without one, the text
+    # is chunked as a whole, as before.
+    paragraphs = split_into_paragraphs(text) if paragraph_gap > 0 else [text]
+    sentence_groups = []
+    paragraph_ends = []  # paragraph_ends[i]: chunk i is the last chunk of its paragraph
+    for paragraph in paragraphs:
+        paragraph = clean_text(paragraph)
+        print("[DEBUG] After text cleanup:", repr(paragraph))
+        sentences = split_into_sentences(paragraph)
+        print(f"\033[32m[DEBUG] Split text into {len(sentences)} sentences.\033[0m")
+        groups = group_into_chunks(sentences, enable_batching, smart_batch_short_sentences)
+        if not groups:
+            continue
+        sentence_groups.extend(groups)
+        paragraph_ends.extend([False] * (len(groups) - 1) + [True])
+    if paragraph_gap > 0:
+        print(f"\033[32m[DEBUG] {len(paragraphs)} paragraph(s), {len(sentence_groups)} chunk(s).\033[0m")
 
     tracker = tracker or ProgressTracker()
     # Share of each generation's progress bar spent generating chunks; the rest is
@@ -1531,7 +1706,7 @@ def process_text_for_tts(
         print(f"\033[43m[DEBUG] Starting generation {gen_index+1}/{num_generations} with seed {this_seed}\033[0m")
 
         chunk_candidate_map = {}
-        waveform_list = []  # Initialize waveform_list here to ensure it’s defined
+        selected_chunks = []  # (chunk_idx, wav path) of the audio chosen for each chunk, in order
 
         # -------- CHUNK GENERATION --------
         if enable_parallel:
@@ -1698,8 +1873,7 @@ def process_text_for_tts(
                     if chunk_validations[chunk_idx]:
                         best_path = sorted(chunk_validations[chunk_idx], key=lambda x: x[0])[0][1]
                         print(f"\033[32m[DEBUG] Selected {best_path} as best candidate for chunk {chunk_idx} \033[1;33m(PASSED Whisper check)\033[0m")
-                        waveform, sr = load_wav(best_path)
-                        waveform_list.append(waveform)
+                        selected_chunks.append((chunk_idx, best_path))
                     elif chunk_failed_candidates[chunk_idx]:
                         if use_longest_transcript_on_fail:
                             best_failed = max(chunk_failed_candidates[chunk_idx], key=lambda x: len(x[2]))
@@ -1707,8 +1881,7 @@ def process_text_for_tts(
                         else:
                             best_failed = max(chunk_failed_candidates[chunk_idx], key=lambda x: x[0])
                             print(f"\033[33m[WARNING] No candidate passed for chunk {chunk_idx}. Using failed candidate with highest score: {best_failed[1]} (score={best_failed[0]:.3f})\033[0m")
-                        waveform, sr = load_wav(best_failed[1])
-                        waveform_list.append(waveform)
+                        selected_chunks.append((chunk_idx, best_failed[1]))
                     elif sentence_groups[chunk_idx].strip():
                         print(f"[ERROR] No candidates were generated for chunk {chunk_idx}.")
             finally:
@@ -1730,26 +1903,69 @@ def process_text_for_tts(
                 if valid_candidates:
                     best = min(valid_candidates, key=lambda c: (c['cand_idx'], c['attempt']))
                     print(f"\033[32m[DEBUG] [Bypass Whisper] Selected {best['path']} (first usable candidate) for chunk {chunk_idx}\033[0m")
-                    waveform, sr = load_wav(best['path'])
-                    waveform_list.append(waveform)
+                    selected_chunks.append((chunk_idx, best['path']))
                 elif sentence_groups[chunk_idx].strip():
                     print(f"\033[33m[WARNING] No valid candidates found for chunk {chunk_idx} (all generations failed)\033[0m")
 
 
-        if not waveform_list:
+        if not selected_chunks:
             print(f"\033[33m[WARNING] No audio generated in generation {gen_index+1}\033[0m")
             continue
 
-        full_audio = torch.cat(waveform_list, dim=1)
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")[:-3]
         filename_suffix = f"{timestamp}_gen{gen_index+1}_seed{this_seed}"
         wav_output = f"output/{input_basename}audio_{filename_suffix}.wav"
-        save_wav(wav_output, full_audio, model.sr)
-        print(f"\33[104m[DEBUG] \33[5mFinal audio concatenated, output file: {wav_output}\033[0m")
+
+        if use_gaps:
+            # Denoise and Auto-Editor each chunk first, then join the chunks with the
+            # requested pauses (see postprocess_chunk_for_gaps).
+            check_stop()
+            keep_pre_ae = use_auto_editor and keep_original_wav
+            if use_pyrnnoise or use_auto_editor:
+                if use_pyrnnoise and denoise_backend == DENOISE_BACKEND_DFN3:
+                    _find_or_fetch_deep_filter()  # download once, not from every worker
+                total = len(selected_chunks)
+                post_end = validate_end + (1.0 - validate_end) / 2
+                tracker.update(gen_index, validate_end, post_end, 0, total, f"Post-processing chunks 0/{total}")
+                results = [None] * total
+                workers = num_parallel_workers if enable_parallel else 1
+                with ThreadPoolExecutor(max_workers=max(1, int(workers))) as executor:
+                    futures = {
+                        executor.submit(
+                            postprocess_chunk_for_gaps,
+                            path, os.path.join("temp", f"post_gen{gen_index+1}_chunk_{chunk_idx:03d}.wav"),
+                            use_pyrnnoise, denoise_backend, use_auto_editor, ae_threshold, ae_margin, keep_pre_ae,
+                        ): pos
+                        for pos, (chunk_idx, path) in enumerate(selected_chunks)
+                    }
+                    for done, future in enumerate(as_completed(futures), start=1):
+                        results[futures[future]] = future.result()
+                        if _stop_event.is_set():
+                            for f in futures:
+                                f.cancel()
+                            raise GenerationStopped()
+                        tracker.update(gen_index, validate_end, post_end, done, total, f"Post-processing chunks {done}/{total}")
+                final_wavs = [final for _, final in results]
+                pre_ae_wavs = [pre for pre, _ in results]
+            else:
+                final_wavs = [load_wav(path)[0][0].numpy() for _, path in selected_chunks]
+                pre_ae_wavs = []
+
+            gaps = boundary_gaps([chunk_idx for chunk_idx, _ in selected_chunks], paragraph_ends, sentence_gap, paragraph_gap)
+            if keep_pre_ae:
+                original = join_with_gaps(pre_ae_wavs, gaps, model.sr)
+                save_wav(wav_output.replace(".wav", "_original.wav"), torch.from_numpy(original).unsqueeze(0), model.sr)
+            full_audio = torch.from_numpy(join_with_gaps(final_wavs, gaps, model.sr)).unsqueeze(0)
+            save_wav(wav_output, full_audio, model.sr)
+            print(f"\33[104m[DEBUG] \33[5mFinal audio joined with pauses (sentence {sentence_gap}s, paragraph {paragraph_gap}s), output file: {wav_output}\033[0m")
+        else:
+            full_audio = torch.cat([load_wav(path)[0] for _, path in selected_chunks], dim=1)
+            save_wav(wav_output, full_audio, model.sr)
+            print(f"\33[104m[DEBUG] \33[5mFinal audio concatenated, output file: {wav_output}\033[0m")
 
         # --- DENOISE (optional, before Auto-Editor) ---
         check_stop()
-        if use_pyrnnoise:
+        if use_pyrnnoise and not use_gaps:
             tracker.update(gen_index, validate_end, 1.0, 0, 4, "Post-processing: denoising")
             try:
                 backend = _denoise_in_place(wav_output, denoise_backend)
@@ -1761,53 +1977,22 @@ def process_text_for_tts(
                 print(f"[ERROR] RNNoise failed: {e}")
                 
         check_stop()
-        if use_auto_editor:
+        if use_auto_editor and not use_gaps:
             tracker.update(gen_index, validate_end, 1.0, 1, 4, "Post-processing: auto-editor")
+            backup_path = wav_output.replace(".wav", "_original.wav")
             try:
-                cleaned_output = wav_output.replace(".wav", "_cleaned.wav")
-                stereo_input = wav_output.replace(".wav", "_ae_stereo.wav")
                 if keep_original_wav:
-                    backup_path = wav_output.replace(".wav", "_original.wav")
                     os.rename(wav_output, backup_path)
                     auto_editor_input = backup_path
                 else:
                     auto_editor_input = wav_output
-
-                # auto-editor 29.x renders mono WAVs at double speed padded with silence,
-                # so feed it a stereo copy and downmix the result back to mono.
-                subprocess.run([
-                    "ffmpeg", "-y", "-loglevel", "error", "-i", auto_editor_input, "-ac", "2", stereo_input
-                ], check=True)
-
-                auto_editor_cmd = [
-                    "auto-editor",
-                    "--edit", f"audio:threshold={ae_threshold}",
-                    "--margin", f"{ae_margin}s",
-                    "--no-open",  # don't launch the default media player
-                    *([] if CONSOLE_PROGRESS else ["--progress", "none"]),
-                    stereo_input,
-                    "-o", cleaned_output
-                ]
-
-                subprocess.run(auto_editor_cmd, check=True)
-
-                if os.path.exists(cleaned_output):
-                    subprocess.run([
-                        "ffmpeg", "-y", "-loglevel", "error", "-i", cleaned_output, "-ac", "1", wav_output
-                    ], check=True)
-                    print(f"\033[32m[DEBUG] Post-processed with auto-editor: {wav_output}\033[0m")
+                _auto_editor_file(auto_editor_input, wav_output, ae_threshold, ae_margin)
+                print(f"\033[32m[DEBUG] Post-processed with auto-editor: {wav_output}\033[0m")
             except Exception as e:
                 print(f"[ERROR] Auto-editor post-processing failed: {e}")
                 # Restore the original if it was moved aside, so later steps still find wav_output
                 if keep_original_wav and not os.path.exists(wav_output) and os.path.exists(backup_path):
                     shutil.copyfile(backup_path, wav_output)
-            finally:
-                for p in [stereo_input, cleaned_output]:
-                    try:
-                        if os.path.exists(p):
-                            os.remove(p)
-                    except Exception:
-                        pass
 
         check_stop()
         if normalize_audio:
@@ -1865,6 +2050,8 @@ def process_text_for_tts(
             "use_auto_editor_checkbox": use_auto_editor,
             "threshold_slider": ae_threshold,
             "margin_slider": ae_margin,
+            "sentence_gap_slider": sentence_gap,
+            "paragraph_gap_slider": paragraph_gap,
             "export_format_checkboxes": export_formats,
             "enable_batching_checkbox": enable_batching,
             "to_lowercase_checkbox": to_lowercase,
@@ -1934,7 +2121,7 @@ whisper_model_map = {
 def apply_settings_json(settings_json):
     import json
     if not settings_json:
-        return [gr.update() for _ in range(37)]
+        return [gr.update() for _ in range(39)]
     try:
         with open(settings_json.name, "r", encoding="utf-8") as f:
             loaded = json.load(f)
@@ -1979,7 +2166,7 @@ def apply_settings_json(settings_json):
         if db not in DENOISE_BACKENDS:
             db = DENOISE_BACKEND_RNNOISE
 
-        # --- CRITICAL: return values in EXACT outputs order (37) ---
+        # --- CRITICAL: return values in EXACT outputs order (39) ---
         return [
             loaded.get("text_input", ""),                              # 0
             None,                                                      # 1 text_file_input (cannot load)
@@ -2018,10 +2205,12 @@ def apply_settings_json(settings_json):
             _float(loaded.get("normalize_lra_slider", 7), 7),          # 34
             loaded.get("sound_words_field", ""),                       # 35
             db,                                                        # 36 denoise_backend_dropdown
+            _float(loaded.get("sentence_gap_slider", 0.0), 0.0),       # 37
+            _float(loaded.get("paragraph_gap_slider", 0.0), 0.0),      # 38
         ]
     except Exception as e:
         print(f"[ERROR] Failed to load settings JSON: {e}")
-        return [gr.update() for _ in range(37)]
+        return [gr.update() for _ in range(39)]
 
 
 
@@ -2136,6 +2325,17 @@ def main(server_name=None, server_port=None, share=False):
                         threshold_slider = gr.Slider(0.01, 0.5, value=settings["threshold_slider"], step=0.01, label="Auto-Editor Volume Threshold")
                         margin_slider = gr.Slider(0.0, 2.0, value=settings["margin_slider"], step=0.1, label="Auto-Editor Margin (seconds)")
 
+                        sentence_gap_slider = gr.Slider(
+                            0.0, 5.0, value=settings["sentence_gap_slider"], step=0.05,
+                            label="Pause Between Sentences (seconds, 0 = natural)",
+                            info="Silence between generated chunks. Sentences batched into one chunk keep their natural pause.",
+                        )
+                        paragraph_gap_slider = gr.Slider(
+                            0.0, 5.0, value=settings["paragraph_gap_slider"], step=0.05,
+                            label="Pause Between Paragraphs (seconds, 0 = natural)",
+                            info="Paragraphs are separated by a blank line. Chunks never span two paragraphs when this is set.",
+                        )
+
                         normalize_audio_checkbox = gr.Checkbox(label="Normalize with ffmpeg (loudness/peak)", value=settings["normalize_audio_checkbox"])
                         normalize_method_dropdown = gr.Dropdown(
                             choices=["ebu", "peak"], value=settings["normalize_method_dropdown"], label="Normalization Method"
@@ -2199,6 +2399,8 @@ def main(server_name=None, server_port=None, share=False):
                                 normalize_lra_slider,                # 34
                                 sound_words_field,                   # 35
                                 denoise_backend_dropdown,            # 36
+                                sentence_gap_slider,                 # 37
+                                paragraph_gap_slider,                # 38
                             ]
                         )
 
@@ -2247,6 +2449,8 @@ def main(server_name=None, server_port=None, share=False):
                     "use_faster_whisper_checkbox",
                     "separate_files_checkbox",
                     "denoise_backend_dropdown",
+                    "sentence_gap_slider",
+                    "paragraph_gap_slider",
                 ]
                 if len(keys) != len(vals):
                     raise ValueError(f"[SETTINGS ERROR] collect_ui_settings: Number of values ({len(vals)}) does not match keys ({len(keys)})!")
@@ -2305,6 +2509,8 @@ def main(server_name=None, server_port=None, share=False):
                     use_faster_whisper_checkbox,  #34
                     separate_files_checkbox,      #35
                     denoise_backend_dropdown,     #36
+                    sentence_gap_slider,          #37
+                    paragraph_gap_slider,         #38
                 ],
                 outputs=[output_audio, audio_dropdown, audio_preview, status_box],
             )
@@ -2422,7 +2628,12 @@ def main(server_name=None, server_port=None, share=False):
               Adds a buffer before and after detected audio to avoid cutting words or breaths.
             - **Keep Original WAV (before Auto-Editor):**  
               If enabled, the unprocessed audio is also saved, alongside the cleaned-up version.
-            - **Normalize with ffmpeg (loudness/peak):**  
+            - **Pause Between Sentences (seconds):**
+              Silence between generated chunks. `0` keeps the natural pause. Sentences batched or smart-appended into one chunk keep their natural pause; turn both off for a set pause after every sentence.
+            - **Pause Between Paragraphs (seconds):**
+              Silence where a paragraph ends (paragraphs are separated by a blank line). `0` keeps the natural pause. While set, chunks never span two paragraphs.
+              - *While either pause is set, denoising and Auto-Editor run on each chunk before the pauses are inserted, so Auto-Editor doesn't shorten them.*
+            - **Normalize with ffmpeg (loudness/peak):**
               Uses `ffmpeg` to adjust output volume.  
               - *Loudness normalization* matches the volume across different audio files.  
               - *Peak normalization* ensures audio doesn't exceed a certain volume.
