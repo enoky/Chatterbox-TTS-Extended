@@ -5,6 +5,7 @@ import random
 import datetime
 import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import dataclasses
 from dataclasses import dataclass
 
 import torch
@@ -34,53 +35,18 @@ from .candidates import set_seed, process_one_chunk_deterministic
 
 
 @spaces.GPU
-def generate_batch_tts(
-    text: str,
-    text_file,
-    audio_prompt_path_input,
-    exaggeration_input: float,
-    temperature_input: float,
-    seed_num_input: int,
-    cfgw_input: float,
-    use_pyrnnoise: bool,
-    use_auto_editor: bool,
-    ae_threshold: float,
-    ae_margin: float,
-    export_formats: list,
-    enable_batching: bool,
-    to_lowercase: bool,
-    normalize_spacing: bool,
-    fix_dot_letters: bool,
-    remove_reference_numbers: bool,
-    keep_original_wav: bool,
-    smart_batch_short_sentences: bool,
-    disable_watermark: bool,
-    num_generations: int,
-    normalize_audio: bool,
-    normalize_method: str,
-    normalize_level: float,
-    normalize_tp: float,
-    normalize_lra: float,
-    num_candidates_per_chunk: int,
-    max_attempts_per_candidate: int,
-    bypass_whisper_checking: bool,
-    whisper_model_name: str,
-    enable_parallel: bool = True,
-    num_parallel_workers: int = 4,
-    use_longest_transcript_on_fail: bool = False,
-    sound_words_field: str = "",
-    use_faster_whisper: bool = False,
-    generate_separate_audio_files: bool = False,
-    denoise_backend: str = DENOISE_BACKEND_RNNOISE,
-    sentence_gap: float = 0.0,
-    paragraph_gap: float = 0.0,
-    tracker=None,
-) -> list[str]:
+def generate_batch_tts(text: str, text_file, options: "TTSOptions", tracker=None) -> list[str]:
+    """
+    Run a TTS job for the Text Input box, or for uploaded text files: joined into
+    one job, or one job per file when options.generate_separate_audio_files is
+    set. Returns the output paths, including those finished before a Stop.
+    """
+    audio_prompt_path_input = options.audio_prompt_path_input
     print(f"[DEBUG] Received audio_prompt_path_input: {audio_prompt_path_input!r}")
     tracker = tracker or ProgressTracker()
 
     if not audio_prompt_path_input or (isinstance(audio_prompt_path_input, str) and not os.path.isfile(audio_prompt_path_input)):
-        audio_prompt_path_input = None
+        options = dataclasses.replace(options, audio_prompt_path_input=None)
     tracker.message("Loading TTS model…")
     model = get_or_load_model()
 
@@ -88,22 +54,8 @@ def generate_batch_tts(
     collected_outputs = []
 
     def run_job(job_text, job_basename, job_index=0):
-        tracker.start_job(job_index, num_generations, job_basename.rstrip("_"))
-        process_text_for_tts(
-            job_text, job_basename, audio_prompt_path_input,
-            exaggeration_input, temperature_input, seed_num_input, cfgw_input,
-            use_pyrnnoise,
-            use_auto_editor, ae_threshold, ae_margin, export_formats, enable_batching,
-            to_lowercase, normalize_spacing, fix_dot_letters, remove_reference_numbers, keep_original_wav,
-            smart_batch_short_sentences, disable_watermark, num_generations,
-            normalize_audio, normalize_method, normalize_level, normalize_tp,
-            normalize_lra, num_candidates_per_chunk, max_attempts_per_candidate,
-            bypass_whisper_checking, whisper_model_name, enable_parallel,
-            num_parallel_workers, use_longest_transcript_on_fail, sound_words_field, use_faster_whisper,
-            denoise_backend=denoise_backend,
-            sentence_gap=sentence_gap, paragraph_gap=paragraph_gap,
-            tracker=tracker, output_paths=collected_outputs,
-        )
+        tracker.start_job(job_index, options.num_generations, job_basename.rstrip("_"))
+        process_text_for_tts(job_text, job_basename, options, tracker=tracker, output_paths=collected_outputs)
 
     # PATCH: Get file basename (to prepend) if a text file was uploaded
     # Support for multiple file uploads
@@ -120,7 +72,7 @@ def generate_batch_tts(
 
     if files:
         # If generating separate audio files per text file:
-        if generate_separate_audio_files:
+        if options.generate_separate_audio_files:
             all_jobs = []
             for fobj in files:
                 try:
@@ -175,7 +127,7 @@ VALIDATE_END = 0.9
 
 @dataclass
 class TTSOptions:
-    """Every user option for one TTS job; see process_text_for_tts."""
+    """Every user option for a TTS run; the UI builds it with options_from_settings."""
     audio_prompt_path_input: object
     exaggeration_input: float
     temperature_input: float
@@ -212,6 +164,7 @@ class TTSOptions:
     denoise_backend: str = DENOISE_BACKEND_RNNOISE
     sentence_gap: float = 0.0
     paragraph_gap: float = 0.0
+    generate_separate_audio_files: bool = False
 
     @property
     def use_gaps(self):
@@ -224,50 +177,17 @@ class TTSOptions:
                 self.cfgw_input, self.disable_watermark)
 
 
-def process_text_for_tts(
-    text,
-    input_basename,
-    audio_prompt_path_input,
-    exaggeration_input,
-    temperature_input,
-    seed_num_input,
-    cfgw_input,
-    use_pyrnnoise,
-    use_auto_editor,
-    ae_threshold,
-    ae_margin,
-    export_formats,
-    enable_batching,
-    to_lowercase,
-    normalize_spacing,
-    fix_dot_letters,
-    remove_reference_numbers,
-    keep_original_wav,
-    smart_batch_short_sentences,
-    disable_watermark,
-    num_generations,
-    normalize_audio,
-    normalize_method,
-    normalize_level,
-    normalize_tp,
-    normalize_lra,
-    num_candidates_per_chunk,
-    max_attempts_per_candidate,
-    bypass_whisper_checking,
-    whisper_model_name,
-    enable_parallel,
-    num_parallel_workers,
-    use_longest_transcript_on_fail,
-    sound_words_field,
-    use_faster_whisper=False,
-    denoise_backend=DENOISE_BACKEND_RNNOISE,
-    sentence_gap=0.0,
-    paragraph_gap=0.0,
-    tracker=None,
-    output_paths=None,
-):
+def options_from_settings(values, audio_prompt_path_input=None):
+    """TTSOptions from {setting key: value} as the UI collects them (the text is passed separately)."""
+    return TTSOptions(
+        audio_prompt_path_input=audio_prompt_path_input,
+        **{s.param: values[s.key] for s in SETTINGS if s.param != "text"},
+    )
+
+
+def process_text_for_tts(text, input_basename, options, tracker=None, output_paths=None):
     """
-    Turn text into num_generations audio files. Each generation: generate
+    Turn text into options.num_generations audio files. Each generation: generate
     candidates for every chunk, pick one per chunk (Whisper-validated unless
     bypassed), join them, post-process, export, and save a settings sidecar.
     Output paths are appended to output_paths as each generation finishes, so
@@ -277,48 +197,17 @@ def process_text_for_tts(
     if not text or len(text.strip()) == 0:
         raise ValueError("No text provided.")
 
-    opts = TTSOptions(
-        audio_prompt_path_input=audio_prompt_path_input,
-        exaggeration_input=exaggeration_input,
-        temperature_input=temperature_input,
-        seed_num_input=seed_num_input,
-        cfgw_input=cfgw_input,
-        use_pyrnnoise=use_pyrnnoise,
-        use_auto_editor=use_auto_editor,
-        ae_threshold=ae_threshold,
-        ae_margin=ae_margin,
-        export_formats=export_formats,
-        enable_batching=enable_batching,
-        to_lowercase=to_lowercase,
-        normalize_spacing=normalize_spacing,
-        fix_dot_letters=fix_dot_letters,
-        remove_reference_numbers=remove_reference_numbers,
-        keep_original_wav=keep_original_wav,
-        smart_batch_short_sentences=smart_batch_short_sentences,
-        disable_watermark=disable_watermark,
-        num_generations=num_generations,
-        normalize_audio=normalize_audio,
-        normalize_method=normalize_method,
-        normalize_level=normalize_level,
-        normalize_tp=normalize_tp,
-        normalize_lra=normalize_lra,
-        num_candidates_per_chunk=num_candidates_per_chunk,
-        max_attempts_per_candidate=max_attempts_per_candidate,
-        bypass_whisper_checking=bypass_whisper_checking,
-        whisper_model_name=whisper_model_name,
-        enable_parallel=enable_parallel,
-        num_parallel_workers=num_parallel_workers,
-        use_longest_transcript_on_fail=use_longest_transcript_on_fail,
-        sound_words_field=sound_words_field,
-        use_faster_whisper=use_faster_whisper,
-        denoise_backend=denoise_backend,
-        sentence_gap=max(0.0, float(sentence_gap or 0)),
-        paragraph_gap=max(0.0, float(paragraph_gap or 0)),
+    # A copy per job: the pauses are normalized here, and export_output's
+    # fallback for an empty format list must not carry over to the next job.
+    opts = dataclasses.replace(
+        options,
+        sentence_gap=max(0.0, float(options.sentence_gap or 0)),
+        paragraph_gap=max(0.0, float(options.paragraph_gap or 0)),
     )
 
     sound_words = []
-    if sound_words_field and sound_words_field.strip():
-        sound_words = parse_sound_word_field(sound_words_field)
+    if opts.sound_words_field and opts.sound_words_field.strip():
+        sound_words = parse_sound_word_field(opts.sound_words_field)
 
     _prepare_work_dirs()
     sentence_groups, paragraph_ends = build_chunks(text, opts, sound_words)

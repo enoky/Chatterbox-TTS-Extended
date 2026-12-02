@@ -10,11 +10,11 @@ from starlette.middleware import Middleware
 
 from .settings import (
     load_settings, save_settings, whisper_model_choices,
-    SETTINGS, SETTING_KEYS, settings_from_file_data, settings_to_generate_kwargs,
+    SETTINGS, SETTING_KEYS, settings_from_file_data,
 )
 from .denoise import DENOISE_BACKENDS, DENOISE_BACKEND_RNNOISE
 from .progress import _stop_event, _fmt_secs, request_stop, ProgressTracker
-from .pipeline import generate_batch_tts
+from .pipeline import generate_batch_tts, options_from_settings
 from .vc import voice_conversion
 from .ui_help import HELP_MARKDOWN
 
@@ -22,12 +22,12 @@ from .ui_help import HELP_MARKDOWN
 settings = load_settings()        
 
 
-def generate_and_preview(progress=None, **kwargs):
+def generate_and_preview(text, text_file, options, progress=None):
     _stop_event.clear()
     tracker = ProgressTracker(progress)
     start = time.time()
     try:
-        output_paths = generate_batch_tts(**kwargs, tracker=tracker)
+        output_paths = generate_batch_tts(text, text_file, options, tracker=tracker)
     except Exception as e:
         traceback.print_exc()
         gr.Warning(f"Generation failed: {e}")
@@ -242,8 +242,8 @@ def main(server_name=None, server_port=None, share=False):
                 values = dict(zip(SETTING_KEYS, setting_values))
                 save_settings(dict(values))
                 return generate_and_preview(
-                    progress=progress, text_file=text_file, audio_prompt_path_input=ref_audio,
-                    **settings_to_generate_kwargs(values),
+                    values["text_input"], text_file, options_from_settings(values, ref_audio),
+                    progress=progress,
                 )
 
             run_event = run_button.click(

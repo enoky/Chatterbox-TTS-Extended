@@ -1,6 +1,5 @@
 """Tests that the settings registry, the UI and the pipeline agree."""
 import dataclasses
-import inspect
 import json
 import types
 
@@ -35,18 +34,11 @@ def test_keys_and_params_are_unique(app):
     assert len({x.param for x in s.SETTINGS}) == len(s.SETTINGS)
 
 
-def test_every_setting_feeds_a_generate_batch_tts_parameter(app):
-    params = set(inspect.signature(app.pipeline.generate_batch_tts).parameters)
-    from_ui_only = {"text_file", "audio_prompt_path_input", "tracker"}
-    assert {x.param for x in app.settings.SETTINGS} == params - from_ui_only
-
-
-def test_job_settings_are_tts_options_fields(app):
-    # save_generation_settings reads each setting from TTSOptions, apart from
-    # the ones it records specially.
+def test_settings_and_tts_options_fields_match(app):
+    # Every setting but the text becomes a TTSOptions field (options_from_settings),
+    # and every field but the reference audio comes from a setting.
     fields = {f.name for f in dataclasses.fields(app.pipeline.TTSOptions)}
-    not_job_options = {"text", "generate_separate_audio_files"}
-    assert {x.param for x in app.settings.SETTINGS} - not_job_options <= fields
+    assert {x.param for x in app.settings.SETTINGS} - {"text"} == fields - {"audio_prompt_path_input"}
 
 
 def test_defaults_survive_a_save_and_load(app):
@@ -114,12 +106,15 @@ def test_generate_passes_each_control_to_its_parameter(built_ui, app, monkeypatc
     demo, cfg = built_ui
     run_fn = next(bf.fn for bf in demo.fns.values() if getattr(bf.fn, "__name__", None) == "run_generation")
     received = {}
-    monkeypatch.setattr(app.ui, "generate_batch_tts", lambda **kw: received.update(kw) or [])
+
+    def fake_generate(text, text_file, options, tracker=None):
+        received.update(dataclasses.asdict(options), text=text, text_file=text_file)
+        return []
+    monkeypatch.setattr(app.ui, "generate_batch_tts", fake_generate)
     values = [f"value-{i}" for i in range(len(app.settings.SETTINGS))]
     run_fn(None, "files", "ref.wav", *values)
     assert received.pop("text_file") == "files"
     assert received.pop("audio_prompt_path_input") == "ref.wav"
-    received.pop("tracker")
     assert received == {x.param: v for x, v in zip(app.settings.SETTINGS, values)}
     saved = json.load(open("settings.json", encoding="utf-8"))
     assert [saved[k] for k in app.settings.SETTING_KEYS] == values

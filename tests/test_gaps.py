@@ -77,8 +77,9 @@ def _generate(app, monkeypatch, text, sentence_gap, paragraph_gap):
     # Punkt data may not be downloaded in the test environment.
     monkeypatch.setattr(app.pipeline, "split_into_sentences",
                         lambda t: [s for s in re.split(r"(?<=[.!?])\s+", t.strip()) if s])
-    outputs = app.pipeline.process_text_for_tts(
-        text, "t_", None, 0.5, 0.8, 1, 0.5,
+    options = app.pipeline.TTSOptions(
+        audio_prompt_path_input=None, exaggeration_input=0.5, temperature_input=0.8,
+        seed_num_input=1, cfgw_input=0.5,
         use_pyrnnoise=False, use_auto_editor=False, ae_threshold=0.06, ae_margin=0.2,
         export_formats=["wav"], enable_batching=False, to_lowercase=False,
         normalize_spacing=True, fix_dot_letters=False, remove_reference_numbers=False,
@@ -89,6 +90,7 @@ def _generate(app, monkeypatch, text, sentence_gap, paragraph_gap):
         num_parallel_workers=1, use_longest_transcript_on_fail=True, sound_words_field="",
         sentence_gap=sentence_gap, paragraph_gap=paragraph_gap,
     )
+    outputs = app.pipeline.process_text_for_tts(text, "t_", options)
     wav = [p for p in outputs if p.endswith(".wav")][0]
     return sf.info(wav).duration
 

@@ -65,7 +65,7 @@ def events(app, monkeypatch):
 
 def _run(app, **overrides):
     kwargs = dict(
-        text=TEXT, input_basename="t_", audio_prompt_path_input=None,
+        audio_prompt_path_input=None,
         exaggeration_input=0.5, temperature_input=0.8, seed_num_input=7, cfgw_input=0.5,
         use_pyrnnoise=False, use_auto_editor=False, ae_threshold=0.06, ae_margin=0.2,
         export_formats=["wav"], enable_batching=False, to_lowercase=False,
@@ -77,7 +77,7 @@ def _run(app, **overrides):
         num_parallel_workers=1, use_longest_transcript_on_fail=True, sound_words_field="",
     )
     kwargs.update(overrides)
-    return app.pipeline.process_text_for_tts(**kwargs)
+    return app.pipeline.process_text_for_tts(TEXT, "t_", app.pipeline.TTSOptions(**kwargs))
 
 
 def _checks(events):
