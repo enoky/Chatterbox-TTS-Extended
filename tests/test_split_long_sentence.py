@@ -3,8 +3,8 @@ import ast
 
 
 def _load_split_long_sentence():
-    file_path = Path(__file__).resolve().parents[1] / "Chatter.py"
-    source = file_path.read_text()
+    file_path = Path(__file__).resolve().parents[1] / "tts_extended" / "text_processing.py"
+    source = file_path.read_text(encoding="utf-8")
     module_ast = ast.parse(source)
     func_node = next(
         node for node in module_ast.body

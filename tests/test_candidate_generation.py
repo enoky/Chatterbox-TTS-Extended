@@ -8,12 +8,12 @@ import pytest
 import torch
 
 
-def _import_chatter():
+def _import_app():
     root = Path(__file__).resolve().parents[1]
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
-    # Stub the TTS/VC model modules so importing Chatter doesn't load real models.
-    if "Chatter" not in sys.modules:
+    # Stub the TTS/VC model modules so importing the app doesn't load real models.
+    if "tts_extended.models" not in sys.modules:
         chatterbox_mod = types.ModuleType("chatterbox")
         chatterbox_src = types.ModuleType("chatterbox.src")
         inner_cb = types.ModuleType("chatterbox.src.chatterbox")
@@ -41,8 +41,12 @@ def _import_chatter():
             "chatterbox.src.chatterbox.models.t3": t3_pkg,
             "chatterbox.src.chatterbox.models.t3.t3": t3_mod,
         })
-    import Chatter
-    return Chatter
+    import tts_extended.audio
+    import tts_extended.candidates
+    import tts_extended.pipeline
+    import tts_extended.progress
+    import tts_extended.text_processing
+    return tts_extended
 
 
 class RecordingModel:
@@ -69,16 +73,16 @@ class RecordingModel:
 
 
 @pytest.fixture
-def chatter(tmp_path, monkeypatch):
-    Chatter = _import_chatter()
+def app(tmp_path, monkeypatch):
+    app = _import_app()
     monkeypatch.chdir(tmp_path)
     (tmp_path / "temp").mkdir()
-    Chatter._stop_event.clear()
-    return Chatter
+    app.progress._stop_event.clear()
+    return app
 
 
-def _run(Chatter, model, *, candidates=3, attempts=3, bypass=False, retry_number=1, seed=1234):
-    return Chatter.process_one_chunk_deterministic(
+def _run(app, model, *, candidates=3, attempts=3, bypass=False, retry_number=1, seed=1234):
+    return app.candidates.process_one_chunk_deterministic(
         model, "Hello there, this is a test.", 0, 0, seed,
         None, 0.5, 0.8, 0.5,
         True, candidates, attempts,
@@ -87,7 +91,7 @@ def _run(Chatter, model, *, candidates=3, attempts=3, bypass=False, retry_number
     )[1]
 
 
-def test_derive_seed_round_zero_matches_original_formula(chatter):
+def test_derive_seed_round_zero_matches_original_formula(app):
     # Round 0 must keep producing the same seeds as before retry rounds existed,
     # so first-pass output for a given user seed is unchanged.
     for args in [(1234, 0, 0, 0), (99, 5, 2, 1), (2**32 - 1, 12, 9, 9)]:
@@ -97,60 +101,60 @@ def test_derive_seed_round_zero_matches_original_formula(chatter):
                + np.uint64(cand) * np.uint64(10009)
                + np.uint64(attempt) * np.uint64(101))
         expected = int(mix & np.uint64(0xFFFFFFFF)) or 1
-        assert chatter.derive_seed(*args) == expected
-        assert chatter.derive_seed(*args, retry_round=0) == expected
+        assert app.candidates.derive_seed(*args) == expected
+        assert app.candidates.derive_seed(*args, retry_round=0) == expected
 
 
-def test_derive_seed_unique_across_retry_rounds(chatter):
+def test_derive_seed_unique_across_retry_rounds(app):
     seeds = {
-        chatter.derive_seed(1234, 3, cand, attempt, retry_round=rnd)
+        app.candidates.derive_seed(1234, 3, cand, attempt, retry_round=rnd)
         for cand in range(10) for attempt in range(10) for rnd in range(10)
     }
     assert len(seeds) == 10 * 10 * 10
 
 
-def test_successful_candidate_is_not_regenerated(chatter):
+def test_successful_candidate_is_not_regenerated(app):
     model = RecordingModel()
-    cands = _run(chatter, model, candidates=3, attempts=3)
+    cands = _run(app, model, candidates=3, attempts=3)
     # One generation per candidate when nothing fails (not candidates * attempts).
     assert len(model.seeds) == 3
     assert [c["cand_idx"] for c in cands] == [0, 1, 2]
     assert all(c["attempt"] == 0 for c in cands)
 
 
-def test_failed_generation_is_retried_with_next_attempt(chatter):
+def test_failed_generation_is_retried_with_next_attempt(app):
     model = RecordingModel(fail_calls={0})  # first attempt of candidate 0 errors
-    cands = _run(chatter, model, candidates=2, attempts=3)
+    cands = _run(app, model, candidates=2, attempts=3)
     assert len(model.seeds) == 3
     assert [(c["cand_idx"], c["attempt"]) for c in cands] == [(0, 1), (1, 0)]
 
 
-def test_retry_round_uses_new_seeds_and_audio(chatter):
+def test_retry_round_uses_new_seeds_and_audio(app):
     model = RecordingModel()
-    first = _run(chatter, model, candidates=2, attempts=1, retry_number=1)
-    retry = _run(chatter, model, candidates=2, attempts=1, retry_number=2)
+    first = _run(app, model, candidates=2, attempts=1, retry_number=1)
+    retry = _run(app, model, candidates=2, attempts=1, retry_number=2)
     assert not {c["seed"] for c in first} & {c["seed"] for c in retry}
     for a, b in zip(first, retry):
-        wav_a, _ = chatter.load_wav(a["path"])
-        wav_b, _ = chatter.load_wav(b["path"])
+        wav_a, _ = app.audio.load_wav(a["path"])
+        wav_b, _ = app.audio.load_wav(b["path"])
         assert not torch.equal(wav_a, wav_b)
 
 
-def test_first_pass_is_reproducible(chatter):
-    a = _run(chatter, RecordingModel(), candidates=2, attempts=1)
-    b = _run(chatter, RecordingModel(), candidates=2, attempts=1)
+def test_first_pass_is_reproducible(app):
+    a = _run(app, RecordingModel(), candidates=2, attempts=1)
+    b = _run(app, RecordingModel(), candidates=2, attempts=1)
     assert [c["seed"] for c in a] == [c["seed"] for c in b]
 
 
-def test_bypass_stops_after_first_successful_candidate(chatter):
+def test_bypass_stops_after_first_successful_candidate(app):
     model = RecordingModel()
-    cands = _run(chatter, model, candidates=3, attempts=3, bypass=True)
+    cands = _run(app, model, candidates=3, attempts=3, bypass=True)
     assert len(model.seeds) == 1
     assert [(c["cand_idx"], c["attempt"]) for c in cands] == [(0, 0)]
 
 
-def test_bypass_falls_through_failed_attempts(chatter):
+def test_bypass_falls_through_failed_attempts(app):
     model = RecordingModel(fail_calls={0, 1, 2})  # all attempts of candidate 0 fail
-    cands = _run(chatter, model, candidates=3, attempts=3, bypass=True)
+    cands = _run(app, model, candidates=3, attempts=3, bypass=True)
     assert len(model.seeds) == 4
     assert [(c["cand_idx"], c["attempt"]) for c in cands] == [(1, 0)]

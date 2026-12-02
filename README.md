@@ -286,6 +286,25 @@ python zChatter.py
 
 If [FFmpeg](https://ffmpeg.org/download.html) isn’t in your PATH, place the executable alongside the script or add it to PATH.
 
+### Code layout
+
+`Chatter.py` is only the entry point (command-line options, model preload, launch). The application lives in the `tts_extended/` package:
+
+| Module | Contents |
+|---|---|
+| `runtime.py` | Console-progress flag, CUDA library paths, device selection, determinism. Imported first. |
+| `settings.py` | Default settings, `settings.json` load/save, per-generation CSV/JSON export |
+| `models.py` | TTS, VC and Whisper model loading and VRAM offloading |
+| `text_processing.py` | Text cleanup, sentence/paragraph splitting, chunk grouping, sound-word replacement |
+| `candidates.py` | Seeding and per-chunk candidate generation |
+| `whisper_check.py` | Whisper transcription scoring of candidates |
+| `audio.py` | WAV I/O, pauses between chunks, loudness normalization, Auto-Editor |
+| `denoise.py` | RNNoise (ffmpeg arnndn / pyrnnoise) and DeepFilterNet3 |
+| `progress.py` | Stop button handling and progress reporting |
+| `pipeline.py` | The full TTS run: chunks → candidates → validation → post-processing → export |
+| `vc.py` | Voice conversion |
+| `ui.py`, `ui_help.py` | Gradio interface and its help text |
+
 ---
 
 ## 📣 Feedback & Contributions

@@ -41,9 +41,9 @@ def test_voice_conversion_cleans_up_temp_files(monkeypatch, tmp_path):
         "chatterbox.src.chatterbox.tts": tts_mod,
         "chatterbox.src.chatterbox.vc": vc_mod,
     })
-    import Chatter
+    import tts_extended.vc as vc
 
-    monkeypatch.setattr(Chatter, "get_or_load_vc_model", lambda: DummyVCModel())
+    monkeypatch.setattr(vc, "get_or_load_vc_model", lambda: DummyVCModel())
 
     sr = 16000
     duration = 2  # seconds
@@ -56,7 +56,7 @@ def test_voice_conversion_cleans_up_temp_files(monkeypatch, tmp_path):
     temp_dir = tempfile.gettempdir()
     before = {d for d in os.listdir(temp_dir) if d.startswith("vc_chunk_")}
 
-    Chatter.voice_conversion(str(input_path), str(target_path), chunk_sec=0.5)
+    vc.voice_conversion(str(input_path), str(target_path), chunk_sec=0.5)
 
     after = {d for d in os.listdir(temp_dir) if d.startswith("vc_chunk_")}
     assert before == after
