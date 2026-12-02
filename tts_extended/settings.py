@@ -3,8 +3,8 @@
 SETTINGS is the single list of user settings. The defaults, the Load Settings
 handler, the Generate button's inputs, settings.json and the per-generation
 sidecar files are all built from it. Adding a setting means adding one Setting
-here, its control in ui.py (registered under the same key) and its parameter in
-pipeline.generate_batch_tts; tests/test_settings_registry.py checks they agree.
+here, its control in ui.py (registered under the same key) and its field in
+pipeline.TTSOptions; tests/test_settings_registry.py checks they agree.
 """
 import copy
 import os
@@ -173,7 +173,7 @@ _SAME_AS_DEFAULT = object()
 class Setting:
     """One user setting."""
     key: str                  # name in settings.json, the sidecar files and the UI's controls dict
-    param: str                # generate_batch_tts parameter it feeds
+    param: str                # TTSOptions field it feeds ("text" is passed separately)
     default: Any              # value for a fresh install (default_settings)
     load: Callable = _as_is   # converts a value read back from a settings file
     # Value used when a loaded settings file lacks the key, if not `default`
@@ -239,8 +239,3 @@ def settings_from_file_data(loaded):
     file get each setting's missing_value.
     """
     return {s.key: s.load(loaded.get(s.key, s.missing_value), s.missing_value) for s in SETTINGS}
-
-
-def settings_to_generate_kwargs(values):
-    """Map {setting key: value} to generate_batch_tts keyword arguments."""
-    return {s.param: values[s.key] for s in SETTINGS}

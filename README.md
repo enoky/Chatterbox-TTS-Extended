@@ -305,7 +305,7 @@ If [FFmpeg](https://ffmpeg.org/download.html) isn’t in your PATH, place the ex
 | `vc.py` | Voice conversion |
 | `ui.py`, `ui_help.py` | Gradio interface and its help text |
 
-To add a setting: add a `Setting` to `SETTINGS` in `settings.py`, create its control in `ui.py` as `controls["<key>"] = gr...`, and add the matching parameter to `generate_batch_tts` (and `process_text_for_tts` / `TTSOptions` if the pipeline uses it). Loading, saving, the Generate wiring and the sidecar files pick it up from there. `tests/test_settings_registry.py` checks that the three places agree.
+To add a setting: add a `Setting` to `SETTINGS` in `settings.py`, create its control in `ui.py` as `controls["<key>"] = gr...`, and add the matching field to `TTSOptions` in `pipeline.py`, where the pipeline reads it as `opts.<field>`. Loading, saving, the Generate wiring and the sidecar files pick it up from there. `tests/test_settings_registry.py` checks that the three places agree.
 
 ---
 
