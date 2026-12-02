@@ -1,7 +1,19 @@
-"""UI settings: defaults, settings.json load/save, per-generation CSV/JSON export."""
+"""UI settings: the settings registry, settings.json load/save, per-generation CSV/JSON export.
+
+SETTINGS is the single list of user settings. The defaults, the Load Settings
+handler, the Generate button's inputs, settings.json and the per-generation
+sidecar files are all built from it. Adding a setting means adding one Setting
+here, its control in ui.py (registered under the same key) and its parameter in
+pipeline.generate_batch_tts; tests/test_settings_registry.py checks they agree.
+"""
+import copy
 import os
 import json
 import csv
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .denoise import DENOISE_BACKENDS, DENOISE_BACKEND_RNNOISE
 
 
 SETTINGS_PATH = "settings.json"
@@ -22,13 +34,6 @@ def load_settings():
 
 def save_settings(mapping):
     # Ensure "whisper_model_dropdown" is always saved as the label, not code
-    whisper_model_map = {
-        "tiny (~1 GB VRAM OpenAI / ~0.5 GB faster-whisper)": "tiny",
-        "base (~1.2–2 GB OpenAI / ~0.7–1 GB faster-whisper)": "base",
-        "small (~2–3 GB OpenAI / ~1.2–1.7 GB faster-whisper)": "small",
-        "medium (~5–8 GB OpenAI / ~2.5–4.5 GB faster-whisper)": "medium",
-        "large (~10–13 GB OpenAI / ~4.5–6.5 GB faster-whisper)": "large"
-    }
     v = mapping.get("whisper_model_dropdown", "")
     if v not in whisper_model_map:
         label = next((k for k, code in whisper_model_map.items() if code == v), v)
@@ -73,62 +78,6 @@ def save_settings_json(settings_dict, json_path):
         json.dump(settings_dict, f, indent=2, ensure_ascii=False)
 
 
-def default_settings():
-    return {
-        "text_input": """Three Rings for the Elven-kings under the sky,
-
-Seven for the Dwarf-lords in their halls of stone,
-
-Nine for Mortal Men doomed to die,
-
-One for the Dark Lord on his dark throne
-
-In the Land of Mordor where the Shadows lie.
-
-One Ring to rule them all, One Ring to find them,
-
-One Ring to bring them all and in the darkness bind them
-
-In the Land of Mordor where the Shadows lie.""",
-        "separate_files_checkbox": False,
-        "export_format_checkboxes": ["flac", "mp3"],
-        "disable_watermark_checkbox": True,
-        "num_generations_input": 1,
-        "num_candidates_slider": 3,
-        "max_attempts_slider": 3,
-        "bypass_whisper_checkbox": False,
-        "whisper_model_dropdown": "medium (~5–8 GB OpenAI / ~2.5–4.5 GB faster-whisper)",
-        "use_faster_whisper_checkbox": True,
-        "enable_parallel_checkbox": True,
-        "use_longest_transcript_on_fail_checkbox": True,
-        "num_parallel_workers_slider": 4,
-        "exaggeration_slider": 0.5,
-        "cfg_weight_slider": 1.0,
-        "temp_slider": 0.75,
-        "seed_input": 0,
-        "enable_batching_checkbox": False,
-        "smart_batch_short_sentences_checkbox": True,
-        "to_lowercase_checkbox": True,
-        "normalize_spacing_checkbox": True,
-        "fix_dot_letters_checkbox": True,
-        "remove_reference_numbers_checkbox": True,
-        "use_auto_editor_checkbox": False,
-        "keep_original_checkbox": False,
-        "threshold_slider": 0.06,
-        "margin_slider": 0.2,
-        "sentence_gap_slider": 0.0,
-        "paragraph_gap_slider": 0.0,
-        "normalize_audio_checkbox": False,
-        "normalize_method_dropdown": "ebu",
-        "normalize_level_slider": -24,
-        "normalize_tp_slider": -2,
-        "normalize_lra_slider": 7,
-        "sound_words_field": "",
-        "use_pyrnnoise_checkbox": False,
-        "denoise_backend_dropdown": "RNNoise (fast)",
-    }
-
-
 whisper_model_choices = [
     "tiny (~1 GB VRAM OpenAI / ~0.5 GB faster-whisper)",
     "base (~1.2–2 GB OpenAI / ~0.7–1 GB faster-whisper)",
@@ -144,3 +93,154 @@ whisper_model_map = {
     "medium (~5–8 GB OpenAI / ~2.5–4.5 GB faster-whisper)": "medium",
     "large (~10–13 GB OpenAI / ~4.5–6.5 GB faster-whisper)": "large"
 }
+
+_DEFAULT_WHISPER_LABEL = "medium (~5–8 GB OpenAI / ~2.5–4.5 GB faster-whisper)"
+
+_DEFAULT_TEXT = """Three Rings for the Elven-kings under the sky,
+
+Seven for the Dwarf-lords in their halls of stone,
+
+Nine for Mortal Men doomed to die,
+
+One for the Dark Lord on his dark throne
+
+In the Land of Mordor where the Shadows lie.
+
+One Ring to rule them all, One Ring to find them,
+
+One Ring to bring them all and in the darkness bind them
+
+In the Land of Mordor where the Shadows lie."""
+
+
+# ---- Converting values read back from a settings file (see settings_from_file_data) ----
+# Each takes the loaded value (or the setting's load_default when the key is
+# missing) and the load_default, and returns the value to put in the control.
+
+def _as_is(x, default):
+    return x
+
+
+def _as_float(x, default):
+    try:
+        return float(x)
+    except Exception:
+        return default
+
+
+def _as_int(x, default):
+    try:
+        return int(x)
+    except Exception:
+        return default
+
+
+def _as_bool(x, default):
+    if isinstance(x, bool):
+        return x
+    if isinstance(x, (int, float)):
+        return bool(x)
+    if isinstance(x, str):
+        return x.strip().lower() in {"1", "true", "yes", "on"}
+    return default
+
+
+def _as_whisper_label(x, default):
+    # Older files may hold the model code ("medium") instead of the dropdown label
+    if x not in whisper_model_map:
+        inv = {v: k for k, v in whisper_model_map.items()}
+        x = inv.get(x, default)
+    return x
+
+
+def _as_normalize_method(x, default):
+    # Guard against legacy/bad numeric values
+    if isinstance(x, (int, float)) or x not in {"ebu", "peak"}:
+        return default
+    return x
+
+
+def _as_denoise_backend(x, default):
+    if x not in DENOISE_BACKENDS:
+        return default
+    return x
+
+
+_SAME_AS_DEFAULT = object()
+
+
+@dataclass(frozen=True)
+class Setting:
+    """One user setting."""
+    key: str                  # name in settings.json, the sidecar files and the UI's controls dict
+    param: str                # generate_batch_tts parameter it feeds
+    default: Any              # value for a fresh install (default_settings)
+    load: Callable = _as_is   # converts a value read back from a settings file
+    # Value used when a loaded settings file lacks the key, if not `default`
+    load_default: Any = _SAME_AS_DEFAULT
+
+    @property
+    def missing_value(self):
+        return self.default if self.load_default is _SAME_AS_DEFAULT else self.load_default
+
+
+# The order is the order of settings.json's keys.
+SETTINGS = [
+    Setting("text_input", "text", _DEFAULT_TEXT, load_default=""),
+    Setting("exaggeration_slider", "exaggeration_input", 0.5, _as_float),
+    Setting("temp_slider", "temperature_input", 0.75, _as_float),
+    Setting("seed_input", "seed_num_input", 0, _as_int),
+    Setting("cfg_weight_slider", "cfgw_input", 1.0, _as_float),
+    Setting("use_pyrnnoise_checkbox", "use_pyrnnoise", False, _as_bool),
+    Setting("use_auto_editor_checkbox", "use_auto_editor", False, _as_bool),
+    Setting("threshold_slider", "ae_threshold", 0.06, _as_float),
+    Setting("margin_slider", "ae_margin", 0.2, _as_float),
+    Setting("export_format_checkboxes", "export_formats", ["flac", "mp3"], load_default=["wav"]),
+    Setting("enable_batching_checkbox", "enable_batching", False, _as_bool),
+    Setting("to_lowercase_checkbox", "to_lowercase", True, _as_bool),
+    Setting("normalize_spacing_checkbox", "normalize_spacing", True, _as_bool),
+    Setting("fix_dot_letters_checkbox", "fix_dot_letters", True, _as_bool),
+    Setting("remove_reference_numbers_checkbox", "remove_reference_numbers", True, _as_bool),
+    Setting("keep_original_checkbox", "keep_original_wav", False, _as_bool),
+    Setting("smart_batch_short_sentences_checkbox", "smart_batch_short_sentences", True, _as_bool),
+    Setting("disable_watermark_checkbox", "disable_watermark", True, _as_bool, load_default=False),
+    Setting("num_generations_input", "num_generations", 1, _as_int),
+    Setting("normalize_audio_checkbox", "normalize_audio", False, _as_bool),
+    Setting("normalize_method_dropdown", "normalize_method", "ebu", _as_normalize_method),
+    Setting("normalize_level_slider", "normalize_level", -24, _as_float),
+    Setting("normalize_tp_slider", "normalize_tp", -2, _as_float),
+    Setting("normalize_lra_slider", "normalize_lra", 7, _as_float),
+    Setting("num_candidates_slider", "num_candidates_per_chunk", 3, _as_int),
+    Setting("max_attempts_slider", "max_attempts_per_candidate", 3, _as_int),
+    Setting("bypass_whisper_checkbox", "bypass_whisper_checking", False, _as_bool),
+    Setting("whisper_model_dropdown", "whisper_model_name", _DEFAULT_WHISPER_LABEL, _as_whisper_label),
+    Setting("enable_parallel_checkbox", "enable_parallel", True, _as_bool),
+    Setting("num_parallel_workers_slider", "num_parallel_workers", 4, _as_int),
+    Setting("use_longest_transcript_on_fail_checkbox", "use_longest_transcript_on_fail", True, _as_bool),
+    Setting("sound_words_field", "sound_words_field", ""),
+    Setting("use_faster_whisper_checkbox", "use_faster_whisper", True, _as_bool),
+    Setting("separate_files_checkbox", "generate_separate_audio_files", False, _as_bool),
+    Setting("denoise_backend_dropdown", "denoise_backend", DENOISE_BACKEND_RNNOISE, _as_denoise_backend),
+    Setting("sentence_gap_slider", "sentence_gap", 0.0, _as_float),
+    Setting("paragraph_gap_slider", "paragraph_gap", 0.0, _as_float),
+]
+
+SETTING_KEYS = [s.key for s in SETTINGS]
+
+
+def default_settings():
+    return {s.key: copy.deepcopy(s.default) for s in SETTINGS}
+
+
+def settings_from_file_data(loaded):
+    """
+    Values for every setting from a loaded settings/sidecar JSON dict, in
+    SETTINGS order, converting types and older formats. Keys missing from the
+    file get each setting's missing_value.
+    """
+    return {s.key: s.load(loaded.get(s.key, s.missing_value), s.missing_value) for s in SETTINGS}
+
+
+def settings_to_generate_kwargs(values):
+    """Map {setting key: value} to generate_batch_tts keyword arguments."""
+    return {s.param: values[s.key] for s in SETTINGS}

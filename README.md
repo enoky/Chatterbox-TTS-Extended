@@ -293,7 +293,7 @@ If [FFmpeg](https://ffmpeg.org/download.html) isn’t in your PATH, place the ex
 | Module | Contents |
 |---|---|
 | `runtime.py` | Console-progress flag, CUDA library paths, device selection, determinism. Imported first. |
-| `settings.py` | Default settings, `settings.json` load/save, per-generation CSV/JSON export |
+| `settings.py` | The settings registry (`SETTINGS`: every user setting's key, pipeline parameter, default and how saved values are read back), `settings.json` load/save, per-generation CSV/JSON export |
 | `models.py` | TTS, VC and Whisper model loading and VRAM offloading |
 | `text_processing.py` | Text cleanup, sentence/paragraph splitting, chunk grouping, sound-word replacement |
 | `candidates.py` | Seeding and per-chunk candidate generation |
@@ -304,6 +304,8 @@ If [FFmpeg](https://ffmpeg.org/download.html) isn’t in your PATH, place the ex
 | `pipeline.py` | The full TTS run: chunks → candidates → validation → post-processing → export |
 | `vc.py` | Voice conversion |
 | `ui.py`, `ui_help.py` | Gradio interface and its help text |
+
+To add a setting: add a `Setting` to `SETTINGS` in `settings.py`, create its control in `ui.py` as `controls["<key>"] = gr...`, and add the matching parameter to `generate_batch_tts` (and `process_text_for_tts` / `TTSOptions` if the pipeline uses it). Loading, saving, the Generate wiring and the sidecar files pick it up from there. `tests/test_settings_registry.py` checks that the three places agree.
 
 ---
 

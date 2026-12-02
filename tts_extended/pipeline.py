@@ -14,7 +14,7 @@ from pydub import AudioSegment
 from deepfilter_bin import find_or_fetch_deep_filter as _find_or_fetch_deep_filter
 
 from .runtime import DEVICE
-from .settings import save_settings_csv, save_settings_json, whisper_model_map
+from .settings import SETTINGS, save_settings_csv, save_settings_json, whisper_model_map
 from .text_processing import (
     normalize_whitespace, replace_letter_period_sequences, remove_inline_reference_numbers,
     split_into_sentences, split_into_paragraphs, group_into_chunks,
@@ -849,48 +849,22 @@ def save_generation_settings(opts, gen_outputs, this_seed, input_basename):
     Save <first output>.settings.csv and .settings.json recording the options
     used for one generation. The text itself is intentionally not saved.
     """
-    settings_to_save = {
+    # Every setting as the job used it, except these
+    recorded_as = {
         "text_input": "",  # Intentionally blank for privacy
-        "exaggeration_slider": opts.exaggeration_input,
-        "temp_slider": opts.temperature_input,
-        "seed_input": this_seed,
-        "cfg_weight_slider": opts.cfgw_input,
-        "use_pyrnnoise_checkbox": opts.use_pyrnnoise,
-        "denoise_backend_dropdown": opts.denoise_backend,
-        "use_auto_editor_checkbox": opts.use_auto_editor,
-        "threshold_slider": opts.ae_threshold,
-        "margin_slider": opts.ae_margin,
-        "sentence_gap_slider": opts.sentence_gap,
-        "paragraph_gap_slider": opts.paragraph_gap,
-        "export_format_checkboxes": opts.export_formats,
-        "enable_batching_checkbox": opts.enable_batching,
-        "to_lowercase_checkbox": opts.to_lowercase,
-        "normalize_spacing_checkbox": opts.normalize_spacing,
-        "fix_dot_letters_checkbox": opts.fix_dot_letters,
-        "remove_reference_numbers_checkbox": opts.remove_reference_numbers,
-        "keep_original_checkbox": opts.keep_original_wav,
-        "smart_batch_short_sentences_checkbox": opts.smart_batch_short_sentences,
-        "disable_watermark_checkbox": opts.disable_watermark,
-        "num_generations_input": opts.num_generations,
-        "normalize_audio_checkbox": opts.normalize_audio,
-        "normalize_method_dropdown": opts.normalize_method,
-        "normalize_level_slider": opts.normalize_level,
-        "normalize_tp_slider": opts.normalize_tp,
-        "normalize_lra_slider": opts.normalize_lra,
-        "num_candidates_slider": opts.num_candidates_per_chunk,
-        "max_attempts_slider": opts.max_attempts_per_candidate,
-        "bypass_whisper_checkbox": opts.bypass_whisper_checking,
+        "seed_input": this_seed,  # the seed actually used, not 0 for "random"
         "whisper_model_dropdown": next((k for k, v in whisper_model_map.items() if v == opts.whisper_model_name), opts.whisper_model_name),
-        "enable_parallel_checkbox": opts.enable_parallel,
-        "num_parallel_workers_slider": opts.num_parallel_workers,
-        "use_longest_transcript_on_fail_checkbox": opts.use_longest_transcript_on_fail,
-        "sound_words_field": opts.sound_words_field,
-        "use_faster_whisper_checkbox": opts.use_faster_whisper,
         "separate_files_checkbox": False,  # Or True, if that option was used for this job
+    }
+    settings_to_save = {
+        s.key: recorded_as[s.key] if s.key in recorded_as else getattr(opts, s.param)
+        for s in SETTINGS
+    }
+    settings_to_save.update({
         "input_basename": input_basename,  # Additional info, optional
         "audio_prompt_path_input": opts.audio_prompt_path_input,  # Additional info, optional
         "generation_time": datetime.datetime.now().isoformat(),
-    }
+    })
 
     # Name settings files after the first output audio file (base)
     base_out = gen_outputs[0].rsplit('.', 1)[0]  # E.g., output/audiofile_gen1_seedXXXXX
