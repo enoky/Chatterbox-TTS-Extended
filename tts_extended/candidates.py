@@ -44,63 +44,6 @@ def derive_seed(base_seed: int, chunk_idx: int, cand_idx: int, attempt_idx: int,
     return s if s != 0 else 1
 
 
-def process_one_chunk(
-    model, sentence_group, idx, gen_index, this_seed,
-    audio_prompt_path_input, exaggeration_input, temperature_input, cfgw_input,
-    disable_watermark, num_candidates_per_chunk, max_attempts_per_candidate,
-    bypass_whisper_checking,
-    retry_attempt_number=1
-):
-    candidates = []
-    try:
-        if not sentence_group.strip():
-            print(f"\033[32m[DEBUG] Skipping empty sentence group at index {idx}\033[0m")
-            return (idx, candidates)
-        if len(sentence_group) > 300:
-            print(f"\033[33m[WARNING] Very long sentence group at index {idx} (len={len(sentence_group)}); proceeding anyway.\033[0m")
-
-        print(f"\033[32m[DEBUG] Processing group {idx}: len={len(sentence_group)}:\033[33m {sentence_group}\033[0m")
-
-        for cand_idx in range(num_candidates_per_chunk):
-            for attempt in range(max_attempts_per_candidate):
-                candidate_seed = derive_seed(this_seed, idx, cand_idx, attempt)
-                set_seed(candidate_seed)
-                try:
-                    print(f"\033[32m[DEBUG] Generating candidate {cand_idx+1} attempt {attempt+1} for chunk {idx}...\033[0m")
-#                    print(f"[TTS DEBUG] audio_prompt_path passed: {audio_prompt_path_input!r}")
-                    wav = model.generate(
-                        sentence_group,
-                        audio_prompt_path=audio_prompt_path_input,
-                        exaggeration=min(exaggeration_input, 1.0),
-                        temperature=temperature_input,
-                        cfg_weight=cfgw_input,
-                        apply_watermark=not disable_watermark
-                    )
-                    
-
-                    candidate_path = f"temp/gen{gen_index+1}_chunk_{idx:03d}_cand_{cand_idx+1}_try{retry_attempt_number}_seed{candidate_seed}.wav"
-                    save_wav(candidate_path, wav, model.sr)
-                    for _ in range(10):
-                        if os.path.exists(candidate_path) and os.path.getsize(candidate_path) > 1024:
-                            break
-                        time.sleep(0.05)
-                    duration = get_wav_duration(candidate_path)
-                    print(f"\033[32m[DEBUG] Saved candidate {cand_idx+1}, attempt {attempt+1}, duration={duration:.3f}s: {candidate_path}\033[0m")
-                    candidates.append({
-                        'path': candidate_path,
-                        'duration': duration,
-                        'sentence_group': sentence_group,
-                        'cand_idx': cand_idx,
-                        'attempt': attempt,
-                        'seed': candidate_seed,
-                    })
-                    break
-                except Exception as e:
-                    print(f"[ERROR] Candidate {cand_idx+1} generation attempt {attempt+1} failed: {e}")
-    except Exception as exc:
-        print(f"[ERROR] Exception in chunk {idx}: {exc}")
-    return (idx, candidates)
-
 def process_one_chunk_deterministic(
     model, sentence_group, idx, gen_index, this_seed,
     audio_prompt_path_input, exaggeration_input, temperature_input, cfgw_input,

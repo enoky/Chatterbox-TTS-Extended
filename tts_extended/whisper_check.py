@@ -1,5 +1,4 @@
 """Whisper validation of generated candidates."""
-import difflib
 import re
 import string
 
@@ -18,12 +17,6 @@ def normalize_for_compare_all_punct(text):
     text = re.sub(rf"[{re.escape(string.punctuation)}]", '', text)
     text = re.sub(r'\s+', ' ', text)
     return text.lower().strip()
-
-def fuzzy_match(text1, text2, threshold=0.85):
-    t1 = normalize_for_compare_all_punct(text1)
-    t2 = normalize_for_compare_all_punct(text2)
-    seq = difflib.SequenceMatcher(None, t1, t2)
-    return seq.ratio() >= threshold
 
 
 def whisper_check_mp(candidate_path, target_text, whisper_model, use_faster_whisper=False):
