@@ -7,9 +7,13 @@ import torch
 import whisper
 
 from chatterbox.src.chatterbox.tts import ChatterboxTTS
+from chatterbox.src.chatterbox.tts_turbo import ChatterboxTurboTTS
 from chatterbox.src.chatterbox.vc import ChatterboxVC
 
 from .runtime import DEVICE
+from .settings import TTS_MODEL_TURBO, TTS_MODEL_ORIGINAL, TTS_MODELS, load_settings
+
+_TTS_CLASSES = {TTS_MODEL_TURBO: ChatterboxTurboTTS, TTS_MODEL_ORIGINAL: ChatterboxTTS}
 
 
 try:
@@ -33,6 +37,7 @@ def get_or_load_vc_model():
 
 
 MODEL = None
+MODEL_NAME = None  # which of TTS_MODELS is loaded in MODEL
 
 def _free_vram():
     """
@@ -92,11 +97,25 @@ def load_whisper_backend(model_name, use_faster_whisper, device):
         return whisper.load_model(model_name, device=device)
 
 
-def get_or_load_model():
-    global MODEL
+def get_or_load_model(name=None):
+    """The TTS model `name` (one of TTS_MODELS), loading it on first use. Asking for a
+    different model than the loaded one unloads that first. With no name: the loaded
+    model, or else the one chosen in settings.json."""
+    global MODEL, MODEL_NAME
+    if name is None:
+        name = MODEL_NAME or load_settings().get("tts_model_dropdown", TTS_MODEL_TURBO)
+    if name not in TTS_MODELS:
+        print(f"[WARN] Unknown TTS model {name!r}; using {TTS_MODEL_TURBO}.")
+        name = TTS_MODEL_TURBO
+    if MODEL is not None and name != MODEL_NAME:
+        print(f"Switching TTS model: {MODEL_NAME} -> {name}")
+        MODEL = None
+        MODEL_NAME = None
+        _free_vram()
     if MODEL is None:
-        print("Model not loaded, initializing...")
-        MODEL = ChatterboxTTS.from_pretrained(DEVICE)
+        print(f"{name} not loaded, initializing...")
+        MODEL = _TTS_CLASSES[name].from_pretrained(DEVICE)
+        MODEL_NAME = name
         if hasattr(MODEL, 'to') and str(MODEL.device) != DEVICE:
             MODEL.to(DEVICE)
         if hasattr(MODEL, "eval"):

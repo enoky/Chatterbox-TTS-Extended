@@ -20,12 +20,18 @@ HELP_MARKDOWN = """
             ---
 
             ### **TTS Voice/Emotion Controls**
-            - **Emotion Exaggeration:**  
+            - **TTS Model:**  
+              - *Chatterbox-Turbo* (default): a smaller, faster model (350M) with a 2-step audio decoder. Works best with a reference clip over 5 seconds.  
+                Supports paralinguistic tags written in the text, such as `[laugh]`, `[chuckle]`, `[sigh]`, `[cough]`, `[gasp]`, `[groan]`, `[sniff]`, `[shush]` and `[clear throat]`.  
+                It has no Emotion Exaggeration or CFG controls; those sliders are disabled while it is selected.  
+              - *Chatterbox (original)*: the original 500M model, with Emotion Exaggeration and CFG.  
+              Each model downloads from Hugging Face on first use. Switching unloads the other to free VRAM.
+            - **Emotion Exaggeration** (original model only)**:**  
               Controls how dramatically emotions (like excitement, sadness, etc.) are expressed.  
               - *Low values* = more monotone/neutral  
               - *1.0* = model's default expressiveness  
               - *Above 1.0* = extra dramatic
-            - **CFG Weight (Classifier-Free Guidance):**  
+            - **CFG Weight (Classifier-Free Guidance)** (original model only)**:**  
               Governs how strictly the output should follow the input text vs. being natural and expressive.  
               - *Higher values* = more literal, less expressive  
               - *Lower values* = more natural, possibly less faithful to the input

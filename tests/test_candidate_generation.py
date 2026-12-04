@@ -18,11 +18,13 @@ def _import_app():
         chatterbox_src = types.ModuleType("chatterbox.src")
         inner_cb = types.ModuleType("chatterbox.src.chatterbox")
         tts_mod = types.ModuleType("chatterbox.src.chatterbox.tts")
+        turbo_mod = types.ModuleType("chatterbox.src.chatterbox.tts_turbo")
         vc_mod = types.ModuleType("chatterbox.src.chatterbox.vc")
         models_mod = types.ModuleType("chatterbox.src.chatterbox.models")
         t3_pkg = types.ModuleType("chatterbox.src.chatterbox.models.t3")
         t3_mod = types.ModuleType("chatterbox.src.chatterbox.models.t3.t3")
         tts_mod.ChatterboxTTS = type("ChatterboxTTS", (), {})
+        turbo_mod.ChatterboxTurboTTS = type("ChatterboxTurboTTS", (), {})
         vc_mod.ChatterboxVC = type("ChatterboxVC", (), {})
         t3_mod.GenerationInterrupted = type("GenerationInterrupted", (Exception,), {})
         t3_mod.stop_check = None
@@ -36,6 +38,7 @@ def _import_app():
             "chatterbox.src": chatterbox_src,
             "chatterbox.src.chatterbox": inner_cb,
             "chatterbox.src.chatterbox.tts": tts_mod,
+            "chatterbox.src.chatterbox.tts_turbo": turbo_mod,
             "chatterbox.src.chatterbox.vc": vc_mod,
             "chatterbox.src.chatterbox.models": models_mod,
             "chatterbox.src.chatterbox.models.t3": t3_pkg,

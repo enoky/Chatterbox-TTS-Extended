@@ -31,6 +31,8 @@ def test_voice_conversion_cleans_up_temp_files(monkeypatch, tmp_path):
     class ChatterboxVC:
         pass
     tts_mod.ChatterboxTTS = ChatterboxTTS
+    turbo_mod = types.ModuleType("chatterbox.src.chatterbox.tts_turbo")
+    turbo_mod.ChatterboxTurboTTS = type("ChatterboxTurboTTS", (), {})
     vc_mod.ChatterboxVC = ChatterboxVC
     chatterbox_mod.src = chatterbox_src
     chatterbox_src.chatterbox = inner_cb
@@ -39,6 +41,7 @@ def test_voice_conversion_cleans_up_temp_files(monkeypatch, tmp_path):
         "chatterbox.src": chatterbox_src,
         "chatterbox.src.chatterbox": inner_cb,
         "chatterbox.src.chatterbox.tts": tts_mod,
+        "chatterbox.src.chatterbox.tts_turbo": turbo_mod,
         "chatterbox.src.chatterbox.vc": vc_mod,
     })
     import tts_extended.vc as vc

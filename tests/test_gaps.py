@@ -73,7 +73,7 @@ class ToneModel:
 
 
 def _generate(app, monkeypatch, text, sentence_gap, paragraph_gap):
-    monkeypatch.setattr(app.pipeline, "get_or_load_model", lambda: ToneModel())
+    monkeypatch.setattr(app.pipeline, "get_or_load_model", lambda *a, **k: ToneModel())
     # Punkt data may not be downloaded in the test environment.
     monkeypatch.setattr(app.pipeline, "split_into_sentences",
                         lambda t: [s for s in re.split(r"(?<=[.!?])\s+", t.strip()) if s])

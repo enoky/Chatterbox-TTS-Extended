@@ -32,6 +32,30 @@ LLAMA_520M_CONFIG_DICT = dict(
     use_cache=True,
 )
 
+# GPT-2 medium backbone used by Chatterbox-Turbo. Its token embedding (wte) is unused:
+# T3 feeds its own text/speech embeddings. Positions come from GPT-2's own wpe table.
+GPT2_MEDIUM_CONFIG = dict(
+    model_type="gpt2",
+    activation_function="gelu_new",
+    attn_pdrop=0.1,
+    embd_pdrop=0.1,
+    resid_pdrop=0.1,
+    bos_token_id=50256,
+    eos_token_id=50256,
+    initializer_range=0.02,
+    layer_norm_epsilon=1e-05,
+    n_ctx=8196,
+    n_positions=8196,
+    n_embd=1024,
+    hidden_size=1024,
+    n_head=16,
+    n_layer=24,
+    vocab_size=50276,
+    attn_implementation="sdpa",
+    use_cache=True,
+)
+
 LLAMA_CONFIGS = {
     "Llama_520M": LLAMA_520M_CONFIG_DICT,
+    "GPT2_medium": GPT2_MEDIUM_CONFIG,
 }

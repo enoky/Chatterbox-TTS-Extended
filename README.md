@@ -2,7 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enoky/Chatterbox-TTS-Extended/blob/main/Chatterbox_TTS_Extended_Colab.ipynb) [![Run on RunPod](https://img.shields.io/badge/Run_on-RunPod-673AB7)](#run-on-runpod)
 
-Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and batch speech synthesis, voice conversion, and artifact-reduced audio generation. It is based on [Chatterbox-TTS](https://github.com/resemble-ai/chatterbox), but adds:
+Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and batch speech synthesis, voice conversion, and artifact-reduced audio generation. It is based on [Chatterbox-TTS](https://github.com/resemble-ai/chatterbox) and uses [Chatterbox-Turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) by default (the original Chatterbox model is still available from the **TTS Model** dropdown), and adds:
 
 - **Multi-file input & batch output**
 - **Custom candidate generation & validation**
@@ -43,6 +43,7 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 | Text input (box + multi-file upload)      | ✔             | Yes          |
 | Reference audio (conditioning)            | ✔             | Yes          |
 | Separate/merge file output                | ✔             | Yes          |
+| TTS model: Chatterbox-Turbo / original    | ✔             | Yes          |
 | Emotion, CFG, temperature, seed           | ✔             | Yes          |
 | Batch/smart-append/split (sentences)      | ✔             | Yes          |
 | Sound word remove/replace                 | ✔             | Yes          |
@@ -87,8 +88,12 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 
 ## Voice/Emotion/Synthesis Controls
 
-- **Emotion exaggeration:** Slider (0 = flat/neutral, 1 = normal, 2 = exaggerated emotion).
-- **CFG Weight/Pace:** Controls strictness and speech pacing. High = literal, monotone. Low = expressive, dynamic.
+- **TTS Model:**
+  - **Chatterbox-Turbo** (default): 350M-parameter model with a distilled 2-step audio decoder, so it generates faster and uses less VRAM. Works best with a reference clip longer than 5 seconds. Write paralinguistic tags in the text, such as `[laugh]`, `[chuckle]`, `[sigh]` or `[cough]`, to have them performed. Turbo has no emotion exaggeration or CFG, so those sliders are disabled while it is selected.
+  - **Chatterbox (original)**: the original 500M model, with emotion exaggeration and CFG.
+  - Each model downloads from Hugging Face on first use; switching unloads the other to free VRAM. Settings files saved before Turbo was added load with the original model selected.
+- **Emotion exaggeration** (original model only): Slider (0 = flat/neutral, 1 = normal, 2 = exaggerated emotion).
+- **CFG Weight/Pace** (original model only): Controls strictness and speech pacing. High = literal, monotone. Low = expressive, dynamic.
 - **Temperature:** Controls voice randomness/variety.
 - **Random seed:** 0 = new random each run. Any number = repeatable generations.
 

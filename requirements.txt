@@ -24,6 +24,8 @@ silero-vad==5.1.2
 s3tokenizer==0.1.7
 conformer==0.3.2
 resemble-perth==1.0.1
+# Reference-voice loudness normalization for Chatterbox-Turbo (skipped if missing)
+pyloudnorm==0.2.0
 
 # Video / post-processing
 # Note: auto-editor CLI is no longer published on PyPI (last was ~29.x).

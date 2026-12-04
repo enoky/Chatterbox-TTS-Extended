@@ -2,6 +2,8 @@ from ..llama_configs import LLAMA_CONFIGS
 
 
 class T3Config:
+    """Hyperparameters for T3. Class attributes are the original Chatterbox defaults;
+    `turbo()` returns an instance set up for Chatterbox-Turbo."""
     start_text_token = 255
     stop_text_token = 0
     text_tokens_dict_size = 704
@@ -25,3 +27,17 @@ class T3Config:
     @property
     def n_channels(self):
         return LLAMA_CONFIGS[self.llama_config_name]["hidden_size"]
+
+    @classmethod
+    def turbo(cls):
+        """Chatterbox-Turbo: GPT-2 medium backbone, GPT-2 text tokenizer, no emotion/CFG
+        conditioning and no perceiver; a longer speech prompt instead."""
+        hp = cls()
+        hp.text_tokens_dict_size = 50276
+        hp.llama_config_name = "GPT2_medium"
+        hp.speech_tokens_dict_size = 6563
+        hp.input_pos_emb = None
+        hp.speech_cond_prompt_len = 375
+        hp.use_perceiver_resampler = False
+        hp.emotion_adv = False
+        return hp

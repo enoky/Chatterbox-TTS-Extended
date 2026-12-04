@@ -18,6 +18,11 @@ from .denoise import DENOISE_BACKENDS, DENOISE_BACKEND_RNNOISE
 
 SETTINGS_PATH = "settings.json"
 
+# TTS models offered in the UI (see models.get_or_load_model).
+TTS_MODEL_TURBO = "Chatterbox-Turbo"
+TTS_MODEL_ORIGINAL = "Chatterbox (original)"
+TTS_MODELS = [TTS_MODEL_TURBO, TTS_MODEL_ORIGINAL]
+
 
 def load_settings():
     if os.path.exists(SETTINGS_PATH):
@@ -160,6 +165,12 @@ def _as_normalize_method(x, default):
     return x
 
 
+def _as_tts_model(x, default):
+    if x not in TTS_MODELS:
+        return default
+    return x
+
+
 def _as_denoise_backend(x, default):
     if x not in DENOISE_BACKENDS:
         return default
@@ -187,6 +198,8 @@ class Setting:
 # The order is the order of settings.json's keys.
 SETTINGS = [
     Setting("text_input", "text", _DEFAULT_TEXT, load_default=""),
+    # Files saved before Turbo was added were made with the original model.
+    Setting("tts_model_dropdown", "tts_model", TTS_MODEL_TURBO, _as_tts_model, load_default=TTS_MODEL_ORIGINAL),
     Setting("exaggeration_slider", "exaggeration_input", 0.5, _as_float),
     Setting("temp_slider", "temperature_input", 0.75, _as_float),
     Setting("seed_input", "seed_num_input", 0, _as_int),
