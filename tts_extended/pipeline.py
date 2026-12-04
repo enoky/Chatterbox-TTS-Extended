@@ -15,7 +15,7 @@ from pydub import AudioSegment
 from deepfilter_bin import find_or_fetch_deep_filter as _find_or_fetch_deep_filter
 
 from .runtime import DEVICE
-from .settings import SETTINGS, save_settings_csv, save_settings_json, whisper_model_map
+from .settings import SETTINGS, TTS_MODEL_TURBO, save_settings_csv, save_settings_json, whisper_model_map
 from .text_processing import (
     normalize_whitespace, replace_letter_period_sequences, remove_inline_reference_numbers,
     split_into_sentences, split_into_paragraphs, group_into_chunks,
@@ -47,8 +47,8 @@ def generate_batch_tts(text: str, text_file, options: "TTSOptions", tracker=None
 
     if not audio_prompt_path_input or (isinstance(audio_prompt_path_input, str) and not os.path.isfile(audio_prompt_path_input)):
         options = dataclasses.replace(options, audio_prompt_path_input=None)
-    tracker.message("Loading TTS model…")
-    model = get_or_load_model()
+    tracker.message(f"Loading {options.tts_model}…")
+    model = get_or_load_model(options.tts_model)
 
     # Outputs accumulate here so files finished before a Stop are still returned.
     collected_outputs = []
@@ -165,6 +165,7 @@ class TTSOptions:
     sentence_gap: float = 0.0
     paragraph_gap: float = 0.0
     generate_separate_audio_files: bool = False
+    tts_model: str = TTS_MODEL_TURBO
 
     @property
     def use_gaps(self):
@@ -193,7 +194,7 @@ def process_text_for_tts(text, input_basename, options, tracker=None, output_pat
     Output paths are appended to output_paths as each generation finishes, so
     files completed before a Stop are not lost. Returns output_paths.
     """
-    model = get_or_load_model()
+    model = get_or_load_model(options.tts_model)
     if not text or len(text.strip()) == 0:
         raise ValueError("No text provided.")
 

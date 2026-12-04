@@ -9,8 +9,8 @@ from tqdm import tqdm
 import torch
 import torch.nn.functional as F
 from torch import nn, Tensor
-from transformers import LlamaModel, LlamaConfig
-from transformers.generation.logits_process import TopPLogitsWarper, RepetitionPenaltyLogitsProcessor
+from transformers import LlamaModel, LlamaConfig, GPT2Config, GPT2Model
+from transformers.generation.logits_process import TopPLogitsWarper, TopKLogitsWarper, RepetitionPenaltyLogitsProcessor
 
 from .modules.learned_pos_emb import LearnedPositionEmbeddings
 from .modules.cond_enc import T3CondEnc, T3Cond
@@ -57,12 +57,22 @@ def _ensure_BOT_EOT(text_tokens: Tensor, hp):
 class T3(nn.Module):
     """
     Token-To-Token (T3) TTS model using huggingface transformer models as backbones.
+
+    The original model uses a Llama backbone with learned position embeddings; Turbo uses
+    GPT-2 (`self.is_gpt`), which adds its own positions and runs without CFG.
     """
-    def __init__(self, hp=T3Config()):
+    def __init__(self, hp=None):
         super().__init__()
+        hp = hp if hp is not None else T3Config()
         self.hp = hp
-        self.cfg = LlamaConfig(**LLAMA_CONFIGS[hp.llama_config_name])
-        self.tfmr = LlamaModel(self.cfg)
+        config_dict = LLAMA_CONFIGS[hp.llama_config_name]
+        self.is_gpt = config_dict.get("model_type") == "gpt2"
+        if self.is_gpt:
+            self.cfg = GPT2Config(**config_dict)
+            self.tfmr = GPT2Model(self.cfg)
+        else:
+            self.cfg = LlamaConfig(**config_dict)
+            self.tfmr = LlamaModel(self.cfg)
         self.dim = self.cfg.hidden_size
         self.deepspeed_patch_applied = False
 
@@ -72,6 +82,8 @@ class T3(nn.Module):
         self.speech_emb = nn.Embedding(hp.speech_tokens_dict_size, self.dim)
 
         # custom position embedding
+        self.text_pos_emb = None
+        self.speech_pos_emb = None
         if hp.input_pos_emb == "learned":
             max_text_seq_len = hp.max_text_tokens + 2
             self.text_pos_emb = LearnedPositionEmbeddings(max_text_seq_len, self.dim)
@@ -81,7 +93,7 @@ class T3(nn.Module):
 
         # logit projection
         self.text_head = nn.Linear(self.cfg.hidden_size, hp.text_tokens_dict_size, bias=False)
-        self.speech_head = nn.Linear(self.cfg.hidden_size, hp.speech_tokens_dict_size, bias=False)
+        self.speech_head = nn.Linear(self.cfg.hidden_size, hp.speech_tokens_dict_size, bias=self.is_gpt)
         self.compiled = False
 
         # CUDA-graph decoding state, shared by all threads using this model.
@@ -92,6 +104,24 @@ class T3(nn.Module):
     @property
     def device(self):
         return self.speech_head.weight.device
+
+    def _embed_speech_step(self, tokens: Tensor, position: int) -> Tensor:
+        """Embed generated speech tokens (B, 1) at speech `position` for the next decode step.
+        Llama needs T3's learned position; GPT-2 adds its own from the KV-cache length."""
+        emb = self.speech_emb(tokens)
+        if self.speech_pos_emb is not None:
+            emb = emb + self.speech_pos_emb.get_fixed_embedding(position)
+        return emb
+
+    def _ensure_backend(self):
+        if not self.compiled:
+            self.patched_model = T3HuggingfaceBackend(
+                config=self.cfg,
+                llama=self.tfmr,
+                speech_enc=self.speech_emb,
+                speech_head=self.speech_head,
+            )
+            self.compiled = True
 
     def set_inference_dtype(self, dtype: torch.dtype):
         """Run the Llama backbone in `dtype` (fp16/bf16 roughly doubles decode speed on GPUs
@@ -104,8 +134,10 @@ class T3(nn.Module):
         Token cond data needs to be embedded, so that needs to be here instead of in `T3CondEnc`.
         """
         if t3_cond.cond_prompt_speech_tokens is not None and t3_cond.cond_prompt_speech_emb is None:
-            t3_cond.cond_prompt_speech_emb = self.speech_emb(t3_cond.cond_prompt_speech_tokens) + \
-                self.speech_pos_emb(t3_cond.cond_prompt_speech_tokens)
+            t3_cond.cond_prompt_speech_emb = self.speech_emb(t3_cond.cond_prompt_speech_tokens)
+            if self.speech_pos_emb is not None:
+                t3_cond.cond_prompt_speech_emb = t3_cond.cond_prompt_speech_emb + \
+                    self.speech_pos_emb(t3_cond.cond_prompt_speech_tokens)
         return self.cond_enc(t3_cond)  # (B, len_cond, dim)
 
     def _pad_stack_embeds(
@@ -164,8 +196,8 @@ class T3(nn.Module):
             speech_emb = speech_emb + self.speech_pos_emb(speech_tokens)
 
         # If CFG duplication has been applied to the batch (every pair is cond/uncond),
-        # zero out text embeddings on the uncond rows (1,3,5,...).
-        if text_emb.size(0) >= 2:
+        # zero out text embeddings on the uncond rows (1,3,5,...). GPT-2 (Turbo) never uses CFG.
+        if text_emb.size(0) >= 2 and not self.is_gpt:
             text_emb[1::2] = 0.0
 
         embeds, len_cond = self._pad_stack_embeds(cond_emb, text_emb, speech_emb)  # (B, Lmax, D)
@@ -237,10 +269,12 @@ class T3(nn.Module):
         generator: Optional[torch.Generator],
         cond_batch: int,                  # B if CFG>0 else total B
         stop_id: int,
+        top_k: int = 0,
     ) -> Tensor:
         """
         Shared sampling loop, vectorized. Returns predicted cond tokens: (B, T).
         """
+        sampling = (temperature, top_p, top_k, repetition_penalty, generator)
         use_graphs = USE_CUDA_GRAPHS and inputs_embeds.is_cuda and not self._graphs_failed
         if use_graphs:
             # One captured graph per model: threads take turns (the GPU is saturated
@@ -251,8 +285,8 @@ class T3(nn.Module):
                         batch_size=inputs_embeds.size(0),
                         needed_len=inputs_embeds.size(1) + max_new_tokens + 1,
                     )
-                    return self._sample_tokens(decoder, inputs_embeds, cfg_weight, max_new_tokens, temperature,
-                                               top_p, repetition_penalty, generator, cond_batch, stop_id)
+                    return self._sample_tokens(decoder, inputs_embeds, cfg_weight, max_new_tokens,
+                                               *sampling, cond_batch, stop_id)
                 except GenerationInterrupted:
                     raise
                 except Exception as e:
@@ -260,8 +294,8 @@ class T3(nn.Module):
                                    type(e).__name__, e)
                     self._graphs_failed = True
                     self._graph_decoder = None
-        return self._sample_tokens(None, inputs_embeds, cfg_weight, max_new_tokens, temperature,
-                                   top_p, repetition_penalty, generator, cond_batch, stop_id)
+        return self._sample_tokens(None, inputs_embeds, cfg_weight, max_new_tokens,
+                                   *sampling, cond_batch, stop_id)
 
     def _get_graph_decoder(self, batch_size: int, needed_len: int) -> CudaGraphDecoder:
         decoder = self._graph_decoder
@@ -273,10 +307,11 @@ class T3(nn.Module):
         return decoder
 
     def _sample_tokens(self, decoder, inputs_embeds, cfg_weight, max_new_tokens, temperature,
-                       top_p, repetition_penalty, generator, cond_batch, stop_id) -> Tensor:
+                       top_p, top_k, repetition_penalty, generator, cond_batch, stop_id) -> Tensor:
         """The sampling loop. Uses `decoder` (a CudaGraphDecoder) when given, else the
         eager backend with a dynamic KV cache."""
         # Logit processors
+        top_k_warper = TopKLogitsWarper(top_k=top_k) if top_k > 0 else None
         top_p_warper = TopPLogitsWarper(top_p=top_p)
         repetition_penalty_processor = RepetitionPenaltyLogitsProcessor(penalty=repetition_penalty)
 
@@ -334,6 +369,8 @@ class T3(nn.Module):
 
             # Repetition penalty + top-p work on the cond batch
             logits = repetition_penalty_processor(generated_ids, logits)
+            if top_k_warper is not None:
+                logits = top_k_warper(None, logits)
             logits = top_p_warper(None, logits)
 
             probs = torch.softmax(logits, dim=-1)  # (B, V)
@@ -350,7 +387,7 @@ class T3(nn.Module):
                 break
 
             # Advance the model one token (duplicate for CFG if used)
-            next_tok_embed = self.speech_emb(next_token) + self.speech_pos_emb.get_fixed_embedding(i + 1)  # (B,1,D)
+            next_tok_embed = self._embed_speech_step(next_token, i + 1)  # (B,1,D)
             if cfg_weight > 0.0:
                 next_tok_embed = torch.repeat_interleave(next_tok_embed, repeats=2, dim=0)                 # (2B,1,D)
 
@@ -383,13 +420,18 @@ class T3(nn.Module):
         repetition_penalty=2.0,
         cfg_weight=0.0,
         generator: Optional[torch.Generator] = None,
+        top_k=0,
     ) -> Tensor:
         """
         Single-item path (kept for compatibility). Returns (1, T).
         Caller passes text_tokens duplicated for CFG if cfg_weight>0.0.
+        Turbo (GPT-2) text tokens carry no start/stop markers and CFG must be off.
         """
         assert prepend_prompt_speech_tokens is None, "not implemented"
-        _ensure_BOT_EOT(text_tokens, self.hp)
+        if self.is_gpt:
+            assert cfg_weight == 0.0, "CFG is not supported by the Turbo model"
+        else:
+            _ensure_BOT_EOT(text_tokens, self.hp)
         text_tokens = torch.atleast_2d(text_tokens).to(dtype=torch.long, device=self.device)
 
         B = text_tokens.size(0)
@@ -406,23 +448,19 @@ class T3(nn.Module):
             speech_tokens=initial_speech_tokens,
         )
 
-        # Compile backend once
-        if not self.compiled:
-            self.patched_model = T3HuggingfaceBackend(
-                config=self.cfg,
-                llama=self.tfmr,
-                speech_enc=self.speech_emb,
-                speech_head=self.speech_head,
-            )
-            self.compiled = True
+        self._ensure_backend()
 
-        # BOS embed, duplicated for CFG if used, then concat to context
-        device = embeds.device
-        bos_token = torch.tensor([[self.hp.start_speech_token]], dtype=torch.long, device=device)
-        bos_embed = self.speech_emb(bos_token) + self.speech_pos_emb.get_fixed_embedding(0)  # (1,1,D)
-        if use_cfg:
-            bos_embed = torch.cat([bos_embed, bos_embed], dim=0)  # (2,1,D)
-        inputs_embeds = torch.cat([embeds, bos_embed.expand(embeds.size(0), -1, -1)], dim=1)
+        if self.is_gpt:
+            # Turbo was trained with a single BOS (already at the end of `embeds`).
+            inputs_embeds = embeds
+        else:
+            # BOS embed, duplicated for CFG if used, then concat to context
+            device = embeds.device
+            bos_token = torch.tensor([[self.hp.start_speech_token]], dtype=torch.long, device=device)
+            bos_embed = self._embed_speech_step(bos_token, 0)  # (1,1,D)
+            if use_cfg:
+                bos_embed = torch.cat([bos_embed, bos_embed], dim=0)  # (2,1,D)
+            inputs_embeds = torch.cat([embeds, bos_embed.expand(embeds.size(0), -1, -1)], dim=1)
 
         cond_batch = (B // 2) if use_cfg else B
         pred = self._sample_loop(
@@ -431,6 +469,7 @@ class T3(nn.Module):
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p,
+            top_k=top_k,
             repetition_penalty=repetition_penalty,
             generator=generator,
             cond_batch=cond_batch,
@@ -453,8 +492,10 @@ class T3(nn.Module):
         generator: Optional[torch.Generator] = None,
     ) -> Tensor:
         """
-        Batched path. Returns predicted cond tokens (B, T).
+        Batched path. Returns predicted cond tokens (B, T). Original (Llama) model only.
         """
+        if self.is_gpt:
+            raise NotImplementedError("inference_batch supports only the original Chatterbox model")
         _ensure_BOT_EOT(text_tokens, self.hp)
         text_tokens = torch.atleast_2d(text_tokens).to(dtype=torch.long, device=self.device)
         B = text_tokens.size(0)
@@ -477,20 +518,12 @@ class T3(nn.Module):
             speech_tokens=speech_tokens_cfg,
         )
 
-        # Compile backend once
-        if not self.compiled:
-            self.patched_model = T3HuggingfaceBackend(
-                config=self.cfg,
-                llama=self.tfmr,
-                speech_enc=self.speech_emb,
-                speech_head=self.speech_head,
-            )
-            self.compiled = True
+        self._ensure_backend()
 
         # BOS embed for each row (already matched size via expand)
         device = embeds.device
         bos_token = torch.tensor([[self.hp.start_speech_token]], dtype=torch.long, device=device)
-        bos_embed = self.speech_emb(bos_token) + self.speech_pos_emb.get_fixed_embedding(0)  # (1,1,D)
+        bos_embed = self._embed_speech_step(bos_token, 0)  # (1,1,D)
         inputs_embeds = torch.cat([embeds, bos_embed.expand(embeds.size(0), -1, -1)], dim=1)
 
         # Vectorized sampling; cond_batch is B when CFG used, else B

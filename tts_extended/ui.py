@@ -11,6 +11,7 @@ from starlette.middleware import Middleware
 from .settings import (
     load_settings, save_settings, whisper_model_choices,
     SETTINGS, SETTING_KEYS, settings_from_file_data,
+    TTS_MODELS, TTS_MODEL_TURBO,
 )
 from .denoise import DENOISE_BACKENDS, DENOISE_BACKEND_RNNOISE
 from .progress import _stop_event, _fmt_secs, request_stop, ProgressTracker
@@ -152,8 +153,23 @@ def main(server_name=None, server_port=None, share=False):
                             stop_button = gr.Button("Stop", variant="stop", interactive=False)
                         status_box = gr.Textbox(label="Status", value="Idle", interactive=False, lines=1)
                     with gr.Column():
-                        controls["exaggeration_slider"] = gr.Slider(0.0, 2.0, value=settings["exaggeration_slider"], step=0.1, label="Emotion Exaggeration")
-                        controls["cfg_weight_slider"] = gr.Slider(0.1, 1.0, value=settings["cfg_weight_slider"], step=0.01, label="CFG Weight/Pace")
+                        tts_model = settings["tts_model_dropdown"] if settings["tts_model_dropdown"] in TTS_MODELS else TTS_MODEL_TURBO
+                        controls["tts_model_dropdown"] = gr.Dropdown(
+                            choices=TTS_MODELS,
+                            value=tts_model,
+                            label="TTS Model",
+                            info="Turbo: faster, supports tags like [laugh] [chuckle] [cough]; no exaggeration/CFG. "
+                                 "Switching downloads the other model on first use.",
+                        )
+                        is_original = tts_model != TTS_MODEL_TURBO
+                        controls["exaggeration_slider"] = gr.Slider(0.0, 2.0, value=settings["exaggeration_slider"], step=0.1, label="Emotion Exaggeration (original model only)", interactive=is_original)
+                        controls["cfg_weight_slider"] = gr.Slider(0.1, 1.0, value=settings["cfg_weight_slider"], step=0.01, label="CFG Weight/Pace (original model only)", interactive=is_original)
+                        controls["tts_model_dropdown"].change(
+                            fn=lambda m: (gr.update(interactive=m != TTS_MODEL_TURBO),) * 2,
+                            inputs=controls["tts_model_dropdown"],
+                            outputs=[controls["exaggeration_slider"], controls["cfg_weight_slider"]],
+                            queue=False,
+                        )
                         controls["temp_slider"] = gr.Slider(0.01, 5.0, value=settings["temp_slider"], step=0.05, label="Temperature")
                         controls["seed_input"] = gr.Number(value=settings["seed_input"], label="Random Seed (0 for random)")
                         controls["enable_batching_checkbox"] = gr.Checkbox(label="Enable Sentence Batching (Max 300 chars)", value=settings["enable_batching_checkbox"])

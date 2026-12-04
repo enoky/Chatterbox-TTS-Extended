@@ -33,7 +33,7 @@ def app(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     app.progress._stop_event.clear()
     p = app.pipeline
-    monkeypatch.setattr(p, "get_or_load_model", lambda: SeededModel())
+    monkeypatch.setattr(p, "get_or_load_model", lambda *a, **k: SeededModel())
     # Punkt data may not be downloaded in the test environment.
     monkeypatch.setattr(p, "split_into_sentences",
                         lambda t: [s for s in re.split(r"(?<=[.!?])\s+", t.strip()) if s])

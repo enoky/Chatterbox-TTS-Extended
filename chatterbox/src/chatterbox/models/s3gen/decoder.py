@@ -96,6 +96,8 @@ class CausalConv1d(torch.nn.Conv1d):
         x = super(CausalConv1d, self).forward(x)
         return x
 
+from .utils.intmeanflow import get_intmeanflow_time_mixer
+
 
 class ConditionalDecoder(nn.Module):
     def __init__(
@@ -110,6 +112,7 @@ class ConditionalDecoder(nn.Module):
         num_mid_blocks=12,
         num_heads=8,
         act_fn="gelu",
+        meanflow=False,
     ):
         """
         This decoder requires an input with the same shape of the target. So, if your text content
@@ -120,6 +123,7 @@ class ConditionalDecoder(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.causal = causal
+        self.meanflow = meanflow
         self.time_embeddings = SinusoidalPosEmb(in_channels)
         time_embed_dim = channels[0] * 4
         self.time_mlp = TimestepEmbedding(
@@ -216,6 +220,11 @@ class ConditionalDecoder(nn.Module):
         self.final_proj = nn.Conv1d(channels[-1], self.out_channels, 1)
         self.initialize_weights()
 
+        self.time_embed_mixer = None
+        if self.meanflow:
+            # Created after initialize_weights() so its diagonal init is kept.
+            self.time_embed_mixer = get_intmeanflow_time_mixer(time_embed_dim)
+
     def initialize_weights(self):
         for m in self.modules():
             if isinstance(m, nn.Conv1d):
@@ -230,7 +239,11 @@ class ConditionalDecoder(nn.Module):
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
 
-    def forward(self, x, mask, mu, t, spks=None, cond=None):
+    @property
+    def dtype(self):
+        return self.final_proj.weight.dtype
+
+    def forward(self, x, mask, mu, t, spks=None, cond=None, r=None):
         """Forward pass of the UNet1DConditional model.
 
         Args:
@@ -239,6 +252,7 @@ class ConditionalDecoder(nn.Module):
             t (_type_): shape (batch_size)
             spks (_type_, optional): shape: (batch_size, condition_channels). Defaults to None.
             cond (_type_, optional): placeholder for future use. Defaults to None.
+            r: end time for meanflow mode, shape (batch_size)
 
         Raises:
             ValueError: _description_
@@ -250,6 +264,11 @@ class ConditionalDecoder(nn.Module):
 
         t = self.time_embeddings(t).to(t.dtype)
         t = self.time_mlp(t)
+
+        if self.meanflow:
+            r = self.time_embeddings(r).to(t.dtype)
+            r = self.time_mlp(r)
+            t = self.time_embed_mixer(torch.cat([t, r], dim=1))
 
         x = pack([x, mu], "b * t")[0]
 

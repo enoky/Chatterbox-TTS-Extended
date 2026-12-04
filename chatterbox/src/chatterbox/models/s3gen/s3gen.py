@@ -49,9 +49,12 @@ class S3Token2Mel(torch.nn.Module):
     CosyVoice2's CFM decoder maps S3 speech tokens to mel-spectrograms.
 
     TODO: make these modules configurable?
+
+    meanflow=True builds the distilled decoder used by Chatterbox-Turbo (2 steps, no CFG).
     """
-    def __init__(self):
+    def __init__(self, meanflow=False):
         super().__init__()
+        self.meanflow = meanflow
         self.tokenizer = S3Tokenizer("speech_tokenizer_v2_25hz")
         self.mel_extractor = mel_spectrogram # TODO: make it a torch module?
         self.speaker_encoder = CAMPPlus()  # use default args
@@ -84,6 +87,7 @@ class S3Token2Mel(torch.nn.Module):
             num_mid_blocks=12,
             num_heads=8,
             act_fn='gelu',
+            meanflow=meanflow,
         )
         cfm_params = DictConfig({
             "sigma_min": 1e-06,
@@ -172,6 +176,8 @@ class S3Token2Mel(torch.nn.Module):
         # pre-computed ref embedding (prod API)
         ref_dict: Optional[dict] = None,
         finalize: bool = False,
+        n_cfm_timesteps: Optional[int] = None,
+        noised_mels: Optional[torch.Tensor] = None,
     ):
         """
         Generate waveforms from S3 speech tokens and a reference waveform, which the speaker timbre is inferred from.
@@ -211,6 +217,9 @@ class S3Token2Mel(torch.nn.Module):
             token=speech_tokens,
             token_len=speech_token_lens,
             finalize=finalize,
+            n_timesteps=n_cfm_timesteps or (2 if self.meanflow else 10),
+            noised_mels=noised_mels,
+            meanflow=self.meanflow,
             **ref_dict,
         )
         return output_mels
@@ -223,8 +232,8 @@ class S3Token2Wav(S3Token2Mel):
     TODO: make these modules configurable?
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, meanflow=False):
+        super().__init__(meanflow=meanflow)
 
         f0_predictor = ConvRNNF0Predictor()
         self.mel2wav = HiFTGenerator(
@@ -275,8 +284,16 @@ class S3Token2Wav(S3Token2Mel):
         # pre-computed ref embedding (prod API)
         ref_dict: Optional[dict] = None,
         finalize: bool = False,
+        n_cfm_timesteps: Optional[int] = None,
     ):
-        return super().forward(speech_tokens, ref_wav=ref_wav, ref_sr=ref_sr, ref_dict=ref_dict, finalize=finalize)
+        noise = None
+        if self.meanflow:
+            # The distilled decoder starts from fresh noise (2 mel frames per token) instead of
+            # the fixed noise buffer; seeded by the caller's RNG scope.
+            n_tokens = speech_tokens.size(-1)
+            noise = torch.randn(1, 80, n_tokens * 2, device=self.device)
+        return super().forward(speech_tokens, ref_wav=ref_wav, ref_sr=ref_sr, ref_dict=ref_dict, finalize=finalize,
+                               n_cfm_timesteps=n_cfm_timesteps, noised_mels=noise)
 
     @torch.inference_mode()
     def hift_inference(self, speech_feat, cache_source: torch.Tensor = None):
@@ -295,8 +312,10 @@ class S3Token2Wav(S3Token2Mel):
         ref_dict: Optional[dict] = None,
         cache_source: torch.Tensor = None, # NOTE: this arg is for streaming, it can probably be removed here
         finalize: bool = True,
+        n_cfm_timesteps: Optional[int] = None,
     ):
-        output_mels = self.flow_inference(speech_tokens, ref_wav=ref_wav, ref_sr=ref_sr, ref_dict=ref_dict, finalize=finalize)
+        output_mels = self.flow_inference(speech_tokens, ref_wav=ref_wav, ref_sr=ref_sr, ref_dict=ref_dict, finalize=finalize,
+                                          n_cfm_timesteps=n_cfm_timesteps)
         output_wavs, output_sources = self.hift_inference(output_mels, cache_source)
 
         # NOTE: ad-hoc method to reduce "spillover" from the reference clip.
