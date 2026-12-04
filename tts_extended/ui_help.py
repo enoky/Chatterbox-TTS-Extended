@@ -131,6 +131,10 @@ HELP_MARKDOWN = """
             - **Bypass Whisper Checking:**  
               If enabled, skips speech-to-text validation (faster but riskier—may allow more TTS mistakes).  
               - *When off, each candidate is checked using Whisper for accuracy.*
+            - **Reject candidates with noise after the last word:**
+              Uses Whisper's word timestamps to find where the chunk's last word ends. A candidate whose audio carries on for more than 0.5 s after that (the garbled noise the TTS model sometimes adds at the end) fails the check and the chunk is retried like any other failure.
+              - *If every candidate and retry has trailing noise, the one with the least is used, cut at the quietest point just after its last word.*
+              - *If Whisper doesn't recognize the last word (for example a number written as digits), the tail isn't judged for that candidate.*
 
             ---
 

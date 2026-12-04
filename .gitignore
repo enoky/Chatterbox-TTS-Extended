@@ -13,3 +13,4 @@ temp/
 
 # DeepFilterNet binary (downloaded on first use)
 deepfilternet/
+settings.json

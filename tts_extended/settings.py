@@ -245,6 +245,7 @@ SETTINGS = [
     Setting("use_longest_transcript_on_fail_checkbox", "use_longest_transcript_on_fail", True, _as_bool),
     Setting("sound_words_field", "sound_words_field", ""),
     Setting("use_faster_whisper_checkbox", "use_faster_whisper", True, _as_bool),
+    Setting("reject_trailing_noise_checkbox", "reject_trailing_noise", True, _as_bool),
     Setting("separate_files_checkbox", "generate_separate_audio_files", False, _as_bool),
     Setting("denoise_backend_dropdown", "denoise_backend", DENOISE_BACKEND_RNNOISE, _as_denoise_backend),
     Setting("sentence_gap_slider", "sentence_gap", 0.0, _as_float),

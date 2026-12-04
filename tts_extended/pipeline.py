@@ -25,7 +25,7 @@ from .denoise import DENOISE_BACKEND_RNNOISE, DENOISE_BACKEND_DFN3, _denoise_in_
 from .mastering import MASTERING_OFF, master_in_place, preset_sets_loudness
 from .audio import (
     boundary_gaps, join_with_gaps, normalize_with_ffmpeg, _auto_editor_file,
-    postprocess_chunk_for_gaps, save_wav, load_wav,
+    postprocess_chunk_for_gaps, save_wav, load_wav, cut_trailing_noise, TAIL_MAX_SECONDS,
 )
 from .models import (
     get_or_load_model, offload_tts_model, restore_tts_model, load_whisper_backend, _free_vram,
@@ -169,6 +169,7 @@ class TTSOptions:
     tts_model: str = TTS_MODEL_TURBO
     mastering_preset: str = MASTERING_OFF
     mastering_room: float = 0.0
+    reject_trailing_noise: bool = True
 
     @property
     def use_gaps(self):
@@ -433,27 +434,35 @@ def select_with_whisper(model, opts, chunk_candidate_map, sentence_groups, gen_i
         chunk_validations = {chunk_idx: [] for chunk_idx in chunk_candidate_map}
         # chunk_idx -> [(score, path, transcript)] of failing candidates
         chunk_failed_candidates = {chunk_idx: [] for chunk_idx in chunk_candidate_map}
+        # chunk_idx -> [(tail, path, speech_end)] of candidates whose text passed
+        # but which carry on with noise after the last word
+        chunk_tail_noise = {chunk_idx: [] for chunk_idx in chunk_candidate_map}
 
         # Initial sequential Whisper validation
         for cand_num, (chunk_idx, cand) in enumerate(all_candidates):
             check_stop()
             tracker.update(gen_index, gen_end, VALIDATE_END, cand_num, len(all_candidates),
                            f"Whisper check {cand_num + 1}/{len(all_candidates)}")
-            _score_candidate(chunk_idx, cand, whisper.model, opts.use_faster_whisper,
-                             chunk_validations, chunk_failed_candidates)
+            _score_candidate(chunk_idx, cand, whisper.model, opts,
+                             chunk_validations, chunk_failed_candidates, chunk_tail_noise)
 
         _retry_failed_chunks(model, opts, whisper, chunk_candidate_map, sentence_groups,
-                             chunk_validations, chunk_failed_candidates, gen_index, this_seed, tracker)
+                             chunk_validations, chunk_failed_candidates, chunk_tail_noise,
+                             gen_index, this_seed, tracker)
 
         return _pick_validated(chunk_candidate_map, chunk_validations, chunk_failed_candidates,
-                               sentence_groups, opts.use_longest_transcript_on_fail)
+                               sentence_groups, opts.use_longest_transcript_on_fail, chunk_tail_noise)
     finally:
         whisper.unload(log=True)
 
 
-def _score_candidate(chunk_idx, cand, whisper_model, use_faster_whisper,
-                     chunk_validations, chunk_failed_candidates, retry=False):
-    """Transcribe one candidate and file it under chunk_validations or chunk_failed_candidates."""
+def _score_candidate(chunk_idx, cand, whisper_model, opts,
+                     chunk_validations, chunk_failed_candidates, chunk_tail_noise, retry=False):
+    """
+    Transcribe one candidate and file it under chunk_validations, or under
+    chunk_tail_noise if its text passed but audio carries on after the last
+    word (opts.reject_trailing_noise), or else under chunk_failed_candidates.
+    """
     candidate_path = cand['path']
     sentence_group = cand['sentence_group']
     try:
@@ -461,9 +470,15 @@ def _score_candidate(chunk_idx, cand, whisper_model, use_faster_whisper,
             print(f"[ERROR] {'Retry candidate' if retry else 'Candidate'} file missing or too small: {candidate_path}")
             chunk_failed_candidates[chunk_idx].append((0.0, candidate_path, ""))
             return
-        path, score, transcribed = whisper_check_mp(candidate_path, sentence_group, whisper_model, use_faster_whisper)
+        check = whisper_check_mp(candidate_path, sentence_group, whisper_model, opts.use_faster_whisper,
+                                 word_timestamps=opts.reject_trailing_noise)
+        score, transcribed = check.score, check.transcript
         print(f"\033[32m[DEBUG] [Chunk {chunk_idx}] {'RETRY ' if retry else ''}{os.path.basename(candidate_path)}: score={score:.3f}, transcript=\033[33m'{transcribed}'\033[0m")
-        if score >= WHISPER_PASS_THRESHOLD:
+        if score >= WHISPER_PASS_THRESHOLD and check.speech_end is not None and check.tail > TAIL_MAX_SECONDS:
+            print(f"\033[33m[DEBUG] [Chunk {chunk_idx}] {os.path.basename(candidate_path)}: rejected, "
+                  f"{check.tail:.2f}s of audio after the last word (trailing noise)\033[0m")
+            chunk_tail_noise[chunk_idx].append((check.tail, cand['path'], check.speech_end))
+        elif score >= WHISPER_PASS_THRESHOLD:
             chunk_validations[chunk_idx].append((cand['duration'], cand['path']))
         else:
             chunk_failed_candidates[chunk_idx].append((score, cand['path'], transcribed))
@@ -473,7 +488,8 @@ def _score_candidate(chunk_idx, cand, whisper_model, use_faster_whisper,
 
 
 def _retry_failed_chunks(model, opts, whisper, chunk_candidate_map, sentence_groups,
-                         chunk_validations, chunk_failed_candidates, gen_index, this_seed, tracker):
+                         chunk_validations, chunk_failed_candidates, chunk_tail_noise,
+                         gen_index, this_seed, tracker):
     """
     Regenerate and re-check chunks that have no passing candidate, one round at a
     time, until each passes or has used max_attempts_per_candidate rounds. Empty
@@ -508,8 +524,8 @@ def _retry_failed_chunks(model, opts, whisper, chunk_candidate_map, sentence_gro
         for chunk_idx, candidates in retry_candidate_map.items():
             for cand in candidates:
                 check_stop()
-                _score_candidate(chunk_idx, cand, whisper.model, opts.use_faster_whisper,
-                                 chunk_validations, chunk_failed_candidates, retry=True)
+                _score_candidate(chunk_idx, cand, whisper.model, opts,
+                                 chunk_validations, chunk_failed_candidates, chunk_tail_noise, retry=True)
 
         retry_queue = [chunk_idx for chunk_idx in still_need_retry if not chunk_validations[chunk_idx]]
         for chunk_idx in still_need_retry:
@@ -546,18 +562,26 @@ def _regenerate_chunks(model, opts, chunk_indices, chunk_candidate_map, sentence
 
 
 def _pick_validated(chunk_candidate_map, chunk_validations, chunk_failed_candidates,
-                    sentence_groups, use_longest_transcript_on_fail):
+                    sentence_groups, use_longest_transcript_on_fail, chunk_tail_noise=None):
     """
-    Pick one candidate per chunk: the shortest passing one, or if none passed,
-    the failed one with the longest transcript or the highest score.
+    Pick one candidate per chunk: the shortest passing one; if none passed, the
+    one with the least trailing noise, with that noise cut off; else the failed
+    one with the longest transcript or the highest score.
     Returns [(chunk_idx, wav path), ...] in chunk order.
     """
+    chunk_tail_noise = chunk_tail_noise or {}
     selected_chunks = []
     for chunk_idx in sorted(chunk_candidate_map.keys()):
         if chunk_validations[chunk_idx]:
             best_path = sorted(chunk_validations[chunk_idx], key=lambda x: x[0])[0][1]
             print(f"\033[32m[DEBUG] Selected {best_path} as best candidate for chunk {chunk_idx} \033[1;33m(PASSED Whisper check)\033[0m")
             selected_chunks.append((chunk_idx, best_path))
+        elif chunk_tail_noise.get(chunk_idx):
+            tail, path, speech_end = min(chunk_tail_noise[chunk_idx], key=lambda x: x[0])
+            trimmed_path = _write_tail_trimmed(path, speech_end)
+            print(f"\033[33m[WARNING] Every candidate for chunk {chunk_idx} had trailing noise. Using {path} "
+                  f"({tail:.2f}s after the last word) cut at the last word: {trimmed_path}\033[0m")
+            selected_chunks.append((chunk_idx, trimmed_path))
         elif chunk_failed_candidates[chunk_idx]:
             if use_longest_transcript_on_fail:
                 best_failed = max(chunk_failed_candidates[chunk_idx], key=lambda x: len(x[2]))
@@ -569,6 +593,15 @@ def _pick_validated(chunk_candidate_map, chunk_validations, chunk_failed_candida
         elif sentence_groups[chunk_idx].strip():
             print(f"[ERROR] No candidates were generated for chunk {chunk_idx}.")
     return selected_chunks
+
+
+def _write_tail_trimmed(path, speech_end):
+    """Write a copy of the wav at path with the noise after speech_end (seconds) cut off; return its path."""
+    wav, sr = load_wav(path)
+    trimmed = cut_trailing_noise(wav.mean(dim=0).numpy(), sr, speech_end)
+    out_path = os.path.splitext(path)[0] + "_tailcut.wav"
+    save_wav(out_path, torch.from_numpy(trimmed).unsqueeze(0), sr)
+    return out_path
 
 
 # ---------------- Joining chunks ----------------

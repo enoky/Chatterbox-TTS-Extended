@@ -67,6 +67,45 @@ def trim_chunk_edges(wav, sr, trim_start, trim_end):
             out[-fade:] *= ramp[::-1]
     return out
 
+# ---- Trailing noise after the last spoken word ----
+# Audible audio lasting longer than this past the end of the last word Whisper
+# heard counts as trailing noise. On clean Chatterbox chunks that tail measured
+# 0.1-0.4 s (median 0.2 s): Whisper ends words early and the word decays.
+TAIL_MAX_SECONDS = 0.5
+TAIL_CUT_FADE_SECONDS = 0.015
+
+def trailing_audio_seconds(wav, sr, speech_end):
+    """Seconds of audible audio in a 1-D wav after speech_end (seconds); 0 if none."""
+    bounds = _audible_bounds(np.asarray(wav), sr)
+    if bounds is None:
+        return 0.0
+    return max(0.0, bounds[1] / sr - speech_end)
+
+def cut_trailing_noise(wav, sr, speech_end, window=TAIL_MAX_SECONDS):
+    """
+    Cut a 1-D wav at the quietest point within `window` seconds after speech_end,
+    with a short fade-out, dropping the noise that follows the last word. The
+    window covers Whisper ending a word early; the quietest point there is
+    usually the pause between the word and the noise.
+    """
+    wav = np.asarray(wav, dtype=np.float32)
+    frame = max(1, int(sr * GAP_TRIM_FRAME_SECONDS))
+    start = min(len(wav), max(0, int(speech_end * sr)))
+    stop = min(len(wav), start + int(window * sr))
+    n_frames = (stop - start) // frame
+    if n_frames == 0:
+        cut = start
+    else:
+        frames = wav[start:start + n_frames * frame].reshape(n_frames, frame)
+        rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+        smoothed = np.convolve(rms, np.ones(3) / 3, mode="same")  # ignore single-frame dips
+        cut = start + int(np.argmin(smoothed)) * frame + frame // 2
+    out = np.array(wav[:cut], copy=True)
+    fade = min(int(sr * TAIL_CUT_FADE_SECONDS), len(out))
+    if fade > 0:
+        out[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    return out
+
 def join_with_gaps(wavs, gaps, sr):
     """
     Concatenate 1-D wavs. gaps[i] is the pause in seconds between wavs[i] and

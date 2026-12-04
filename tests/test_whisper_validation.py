@@ -23,8 +23,12 @@ class SeededModel:
 
 
 class EventLog(list):
-    """Model swaps and Whisper checks, in order. policy(chunk, try) gives each check's score."""
+    """
+    Model swaps and Whisper checks, in order. policy(chunk, try) gives each check's
+    score, tail_policy(chunk, try) the seconds of audio after the last word.
+    """
     policy = staticmethod(lambda chunk, tr: 1.0)
+    tail_policy = staticmethod(lambda chunk, tr: 0.0)
 
 
 @pytest.fixture
@@ -45,11 +49,14 @@ def events(app, monkeypatch):
     p = app.pipeline
     log = EventLog()
 
-    def check(path, text, model, use_faster_whisper=False):
+    def check(path, text, model, use_faster_whisper=False, word_timestamps=True):
         m = re.search(r"chunk_(\d+)_cand_(\d+)_try(\d+)", path)
         chunk, tr = int(m.group(1)), int(m.group(3))
         log.append(("check", chunk, tr))
-        return path, log.policy(chunk, tr), "x" * (chunk + tr)
+        if not word_timestamps:
+            return app.whisper_check.WhisperCheck(path, log.policy(chunk, tr), "x" * (chunk + tr))
+        return app.whisper_check.WhisperCheck(path, log.policy(chunk, tr), "x" * (chunk + tr),
+                                              speech_end=0.1, tail=log.tail_policy(chunk, tr))
 
     def load(*args):
         log.append(("load_whisper",))
@@ -155,3 +162,42 @@ def test_select_first_usable_takes_earliest_candidate_with_audio(app, tmp_path):
     }
     picked = app.pipeline.select_first_usable(cands, ["a", "b"])
     assert picked == [(0, str(big))]
+
+
+def test_trailing_noise_rejects_candidate_and_retries_chunk(app, events):
+    events.tail_policy = lambda chunk, tr: 0.9 if chunk == 2 and tr < 2 else 0.1
+    outputs = _run(app)
+    assert len(outputs) == 1
+    assert [(c, tr) for c, tr in _checks(events) if tr > 1] == [(2, 2), (2, 2)]
+
+
+def test_trailing_noise_check_can_be_turned_off(app, events):
+    events.tail_policy = lambda chunk, tr: 0.9
+    _run(app, reject_trailing_noise=False)
+    assert all(tr == 1 for _, tr in _checks(events))
+
+
+def test_trailing_noise_on_every_try_uses_a_cut_copy(app, events, monkeypatch):
+    events.tail_policy = lambda chunk, tr: 0.9 if chunk == 0 else 0.0
+    picked = {}
+    real_pick = app.pipeline._pick_validated
+
+    def spy(*args, **kwargs):
+        picked["chunks"] = real_pick(*args, **kwargs)
+        return picked["chunks"]
+    monkeypatch.setattr(app.pipeline, "_pick_validated", spy)
+    outputs = _run(app, max_attempts_per_candidate=2)
+    assert len(outputs) == 1
+    path = dict(picked["chunks"])[0]
+    assert path.endswith("_tailcut.wav") and os.path.exists(path)
+    wav, sr = app.audio.load_wav(path)
+    # cut within the search window after the last word (speech_end=0.1 s)
+    assert wav.shape[1] <= int(sr * (0.1 + app.audio.TAIL_MAX_SECONDS)) + sr // 100
+
+
+def test_pick_validated_prefers_trailing_noise_over_text_failure(app, monkeypatch):
+    monkeypatch.setattr(app.pipeline, "_write_tail_trimmed", lambda path, end: f"cut({path},{end})")
+    picked = app.pipeline._pick_validated(
+        {0: ["c"]}, {0: []}, {0: [(0.5, "failed.wav", "a long transcript")]}, ["text"], True,
+        {0: [(0.9, "noisy.wav", 1.0), (0.5, "less_noisy.wav", 1.2)]})
+    assert picked == [(0, "cut(less_noisy.wav,1.2)")]

@@ -141,6 +141,10 @@ def main(server_name=None, server_port=None, share=False):
                             label="Use faster-whisper (SYSTRAN) backend for Whisper validation (much faster, less VRAM, almost as accurate)",
                             value=settings["use_faster_whisper_checkbox"]
                         )
+                        controls["reject_trailing_noise_checkbox"] = gr.Checkbox(
+                            label="Reject candidates with noise after the last word (uses Whisper word timestamps; if every candidate has it, the noise is cut off)",
+                            value=settings["reject_trailing_noise_checkbox"]
+                        )
                         controls["enable_parallel_checkbox"] = gr.Checkbox(label="Enable Parallel Chunk Processing", value=settings["enable_parallel_checkbox"], visible=False)
                         controls["use_longest_transcript_on_fail_checkbox"] = gr.Checkbox(
                         label="When all candidates fail Whisper check, pick candidate with longest transcript (not highest fuzzy match score)",
