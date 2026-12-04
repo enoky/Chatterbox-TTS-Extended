@@ -14,6 +14,7 @@ from .settings import (
     TTS_MODELS, TTS_MODEL_TURBO,
 )
 from .denoise import DENOISE_BACKENDS, DENOISE_BACKEND_RNNOISE
+from .mastering import MASTERING_CHOICES, ROOM_MAX_PERCENT
 from .progress import _stop_event, _fmt_secs, request_stop, ProgressTracker
 from .pipeline import generate_batch_tts, options_from_settings
 from .vc import voice_conversion
@@ -221,6 +222,17 @@ def main(server_name=None, server_port=None, share=False):
                         )
                         controls["normalize_lra_slider"] = gr.Slider(
                             1, 50, value=settings["normalize_lra_slider"], step=1, label="EBU Loudness Range (LRA, ebu only)"
+                        )
+                        controls["mastering_preset_dropdown"] = gr.Dropdown(
+                            choices=MASTERING_CHOICES,
+                            value=settings["mastering_preset_dropdown"],
+                            label="Mastering Preset (Pedalboard)",
+                            info="EQ, compression and -14 LUFS / -1.5 dB peak; Warm adds low-mid body and gentle saturation. Replaces ffmpeg normalization when on.",
+                        )
+                        controls["mastering_room_slider"] = gr.Slider(
+                            0, ROOM_MAX_PERCENT, value=settings["mastering_room_slider"], step=1,
+                            label="Room Ambience (%, 0 = off)",
+                            info="Short (0.25 s) room ambience under the voice; needs a mastering preset. 3–8 is subtle. Makes the output stereo (voice stays centred, mono-safe).",
                         )
 
 

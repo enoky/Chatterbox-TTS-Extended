@@ -92,6 +92,16 @@ HELP_MARKDOWN = """
             - **EBU Loudness Range (LRA, ebu only):**  
               Controls the dynamic range of the output.  
               - *Lower values* = more compressed sound; *higher values* = more dynamic range.
+            - **Mastering Preset (Pedalboard):**
+              Runs a mastering chain on the final output, after denoising and Auto-Editor.
+              - *Off*: no mastering.
+              - *YouTube Narration*: 80 Hz high-pass, a small cut at 250 Hz (mud), a lift at 3.5 kHz (presence) and 7 kHz (air), 3:1 compression, then loudness set to -14 LUFS (YouTube's playback level) with a -1.5 dB peak limiter.
+              - *YouTube Narration (Warm)*: the same, plus a lift at 160 Hz (chest), gentle low-band saturation for density and firmer 4:1 compression. Fuller, more "radio" sound.
+            - **Room Ambience (%):**
+              Adds short small-room ambience (about 0.25 s, darker as it fades) under the voice, so dry TTS sounds less pasted-on. `0` is off; 3–8 is subtle, above 15 is clearly roomy. Needs a mastering preset.
+              - *The output becomes stereo, but only the reverb is stereo: the voice stays centred and identical in both channels, so it sounds the same on phones and mono speakers.*
+              - *If you will add music or reverb in a video editor, leave this at 0 and add space there instead: reverb baked into the voice can't be removed.*
+              - *A preset that sets loudness replaces ffmpeg normalization, so you can leave that off.* Needs `pip install pedalboard`; skipped with a warning if it is missing.
 
             ---
 

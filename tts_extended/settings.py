@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .denoise import DENOISE_BACKENDS, DENOISE_BACKEND_RNNOISE
+from .mastering import MASTERING_CHOICES, MASTERING_OFF, ROOM_MAX_PERCENT
 
 
 SETTINGS_PATH = "settings.json"
@@ -177,6 +178,16 @@ def _as_denoise_backend(x, default):
     return x
 
 
+def _as_mastering_preset(x, default):
+    if x not in MASTERING_CHOICES:
+        return default
+    return x
+
+
+def _as_room_percent(x, default):
+    return min(max(_as_float(x, default), 0.0), float(ROOM_MAX_PERCENT))
+
+
 _SAME_AS_DEFAULT = object()
 
 
@@ -223,6 +234,8 @@ SETTINGS = [
     Setting("normalize_level_slider", "normalize_level", -24, _as_float),
     Setting("normalize_tp_slider", "normalize_tp", -2, _as_float),
     Setting("normalize_lra_slider", "normalize_lra", 7, _as_float),
+    Setting("mastering_preset_dropdown", "mastering_preset", MASTERING_OFF, _as_mastering_preset),
+    Setting("mastering_room_slider", "mastering_room", 0.0, _as_room_percent),
     Setting("num_candidates_slider", "num_candidates_per_chunk", 3, _as_int),
     Setting("max_attempts_slider", "max_attempts_per_candidate", 3, _as_int),
     Setting("bypass_whisper_checkbox", "bypass_whisper_checking", False, _as_bool),

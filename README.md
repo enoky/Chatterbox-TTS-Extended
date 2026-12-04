@@ -54,6 +54,7 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 | Sentence & paragraph pauses               | ✔             | Yes          |
 | **Denoising (RNNoise / DeepFilterNet3)**  | ✔             | Yes          |
 | FFmpeg normalization (EBU/peak)           | ✔             | Yes          |
+| Mastering presets (YouTube, Warm, room)   | ✔             | Yes          |
 | WAV/MP3/FLAC export                       | ✔             | Yes          |
 | Candidates per chunk, retries, fallback   | ✔             | Yes          |
 | Parallelism (workers)                     | ✔             | Yes          |
@@ -149,6 +150,12 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
   - **EBU R128:** Target loudness, true peak, dynamic range.
   - **Peak:** Quick normalization to prevent clipping.
   - All normalization parameters are user-adjustable.
+- **Mastering presets (Pedalboard):**
+  - **YouTube Narration:** high-pass, gentle EQ (less mud, more presence and air), 3:1 compression, then -14 LUFS integrated loudness with a -1.5 dB peak limiter.
+  - **YouTube Narration (Warm):** the same, plus low-mid warmth (160 Hz), gentle low-band saturation and firmer 4:1 compression for a fuller sound.
+  - **Room Ambience:** optional short small-room ambience (about 0.25 s; 0–30%, 3–8 is subtle). The output becomes stereo with the voice centred and only the reverb stereo, so it stays mono-compatible.
+  - Runs after denoising and Auto-Editor, and replaces FFmpeg normalization when on.
+  - Optional: needs `pedalboard` (in `requirements.txt`); skipped with a warning if it isn't installed.
 
 ---
 
@@ -305,6 +312,7 @@ If [FFmpeg](https://ffmpeg.org/download.html) isn’t in your PATH, place the ex
 | `whisper_check.py` | Whisper transcription scoring of candidates |
 | `audio.py` | WAV I/O, pauses between chunks, loudness normalization, Auto-Editor |
 | `denoise.py` | RNNoise (ffmpeg arnndn / pyrnnoise) and DeepFilterNet3 |
+| `mastering.py` | Mastering presets (EQ, saturation, compression, room ambience, loudness target) |
 | `progress.py` | Stop button handling and progress reporting |
 | `pipeline.py` | The full TTS run: chunks → candidates → validation → post-processing → export |
 | `vc.py` | Voice conversion |
