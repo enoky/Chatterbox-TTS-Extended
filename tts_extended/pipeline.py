@@ -22,6 +22,7 @@ from .text_processing import (
     parse_sound_word_field, smart_remove_sound_words,
 )
 from .denoise import DENOISE_BACKEND_RNNOISE, DENOISE_BACKEND_DFN3, _denoise_in_place
+from .mastering import MASTERING_OFF, master_in_place, preset_sets_loudness
 from .audio import (
     boundary_gaps, join_with_gaps, normalize_with_ffmpeg, _auto_editor_file,
     postprocess_chunk_for_gaps, save_wav, load_wav,
@@ -166,6 +167,8 @@ class TTSOptions:
     paragraph_gap: float = 0.0
     generate_separate_audio_files: bool = False
     tts_model: str = TTS_MODEL_TURBO
+    mastering_preset: str = MASTERING_OFF
+    mastering_room: float = 0.0
 
     @property
     def use_gaps(self):
@@ -643,7 +646,9 @@ def _postprocess_chunks(opts, selected_chunks, keep_pre_ae, gen_index, tracker):
 def post_process_output(opts, wav_output, gen_index, tracker):
     """
     Denoise and Auto-Editor the joined file (unless pauses were inserted, in which
-    case each chunk was already processed on its own), then normalize loudness.
+    case each chunk was already processed on its own), then master and/or
+    normalize loudness. A mastering preset with its own loudness target replaces
+    ffmpeg normalization, which would otherwise undo it.
     """
     check_stop()
     if opts.use_pyrnnoise and not opts.use_gaps:
@@ -652,8 +657,28 @@ def post_process_output(opts, wav_output, gen_index, tracker):
     if opts.use_auto_editor and not opts.use_gaps:
         _auto_edit_output(opts, wav_output, gen_index, tracker)
     check_stop()
+    mastered = False
+    if opts.mastering_preset != MASTERING_OFF:
+        mastered = _master_output(opts, wav_output, gen_index, tracker)
+    check_stop()
     if opts.normalize_audio:
-        _normalize_output(opts, wav_output, gen_index, tracker)
+        if mastered and preset_sets_loudness(opts.mastering_preset):
+            print(f"[33m[INFO] Skipping ffmpeg normalization: the '{opts.mastering_preset}' mastering preset sets the loudness.[0m")
+        else:
+            _normalize_output(opts, wav_output, gen_index, tracker)
+
+
+def _master_output(opts, wav_output, gen_index, tracker):
+    """Master wav_output with opts.mastering_preset. Returns True if it was mastered."""
+    tracker.update(gen_index, VALIDATE_END, 1.0, 2, 4, "Post-processing: mastering")
+    try:
+        if master_in_place(wav_output, opts.mastering_preset, opts.mastering_room):
+            room = f", room {opts.mastering_room:g}%" if opts.mastering_room > 0 else ""
+            print(f"[32m[DEBUG] Mastered with preset '{opts.mastering_preset}'{room}: {wav_output}[0m")
+            return True
+    except Exception as e:
+        print(f"[ERROR] Mastering failed: {e}")
+    return False
 
 
 def _denoise_output(opts, wav_output, gen_index, tracker):
