@@ -74,7 +74,8 @@ def _norm_loudness(wav, sr, target_lufs=-27.0):
         loudness = pyloudnorm.Meter(sr).integrated_loudness(wav)
         gain = 10.0 ** ((target_lufs - loudness) / 20.0)
         if math.isfinite(gain) and gain > 0.0:
-            wav = wav * gain
+            # pyloudnorm returns float64; keep the clip float32 for the tokenizer/encoders.
+            wav = (wav * gain).astype(wav.dtype)
     except Exception as e:
         print(f"[WARN] Reference loudness normalization skipped: {e}")
     return wav
