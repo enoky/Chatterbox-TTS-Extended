@@ -84,7 +84,7 @@ def test_ui_wires_every_setting_into_load_and_generate(built_ui, app):
     labels = {c["id"]: c.get("props", {}).get("label") for c in cfg["components"]}
     deps = {getattr(bf.fn, "__name__", None): d for d, bf in zip(cfg["dependencies"], demo.fns.values())}
     n = len(app.settings.SETTINGS)
-    load, run = deps["apply_settings_json"], deps["run_generation"]
+    load, run = deps["apply_settings_json"], deps["start_generation"]
     assert len(load["outputs"]) == n + 2 and len(run["inputs"]) == n + 2
     # Load Settings writes to the same controls Generate reads, in the same order
     assert load["outputs"] == run["inputs"]
@@ -104,7 +104,7 @@ def test_load_settings_values_line_up_with_outputs(built_ui, app, tmp_path):
 
 def test_generate_passes_each_control_to_its_parameter(built_ui, app, monkeypatch):
     demo, cfg = built_ui
-    run_fn = next(bf.fn for bf in demo.fns.values() if getattr(bf.fn, "__name__", None) == "run_generation")
+    run_fn = next(bf.fn for bf in demo.fns.values() if getattr(bf.fn, "__name__", None) == "start_generation")
     received = {}
 
     def fake_generate(text, text_file, options, tracker=None):
@@ -112,7 +112,8 @@ def test_generate_passes_each_control_to_its_parameter(built_ui, app, monkeypatc
         return []
     monkeypatch.setattr(app.ui, "generate_batch_tts", fake_generate)
     values = [f"value-{i}" for i in range(len(app.settings.SETTINGS))]
-    run_fn(None, "files", "ref.wav", *values)
+    run_fn("files", "ref.wav", *values)
+    app.ui.JOB.wait(10)
     assert received.pop("text_file") == "files"
     assert received.pop("audio_prompt_path_input") == "ref.wav"
     assert received == {x.param: v for x, v in zip(app.settings.SETTINGS, values)}
