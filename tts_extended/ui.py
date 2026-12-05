@@ -15,13 +15,18 @@ from .settings import (
 )
 from .denoise import DENOISE_BACKENDS, DENOISE_BACKEND_RNNOISE
 from .mastering import MASTERING_CHOICES, ROOM_MAX_PERCENT
-from .progress import _stop_event, _fmt_secs, request_stop, ProgressTracker
+from .progress import _stop_event, _fmt_secs, request_stop, ProgressTracker, BackgroundJob
 from .pipeline import generate_batch_tts, options_from_settings
 from .vc import voice_conversion
 from .ui_help import HELP_MARKDOWN
 
 
-settings = load_settings()        
+settings = load_settings()
+
+# The one TTS generation the app runs at a time. It lives here, not in a browser session,
+# so it keeps going (and keeps its result) when the page disconnects or is reloaded.
+JOB = BackgroundJob()
+POLL_SECONDS = 1.0
 
 
 def generate_and_preview(text, text_file, options, progress=None):
@@ -32,7 +37,6 @@ def generate_and_preview(text, text_file, options, progress=None):
         output_paths = generate_batch_tts(text, text_file, options, tracker=tracker)
     except Exception as e:
         traceback.print_exc()
-        gr.Warning(f"Generation failed: {e}")
         return [], gr.update(choices=[], value=None), None, f"❌ Failed after {_fmt_secs(time.time() - start)}: {e}"
     audio_files = [p for p in output_paths if os.path.splitext(p)[1].lower() in [".wav", ".mp3", ".flac"]]
     dropdown_value = audio_files[0] if audio_files else None
@@ -45,6 +49,42 @@ def generate_and_preview(text, text_file, options, progress=None):
         status = f"✅ Done in {elapsed}: {len(audio_files)} audio file(s)."
     return output_paths, gr.update(choices=audio_files, value=dropdown_value), dropdown_value, status
     
+
+def _progress_bar_html(fraction):
+    pct = min(max(fraction, 0.0), 1.0) * 100
+    return (
+        '<div style="height:10px;border-radius:5px;overflow:hidden;'
+        'background:var(--background-fill-secondary, #e5e7eb);">'
+        f'<div style="width:{pct:.1f}%;height:100%;background:var(--color-accent, #f97316);'
+        'transition:width 0.5s;"></div></div>'
+    )
+
+
+def poll_job():
+    """The UI's view of JOB, for the outputs main() wires to the poll timer:
+    Generate, Stop, status, progress bar, files, preview dropdown, preview audio, timer.
+
+    While the job runs this only changes the status and the bar, and keeps the timer on.
+    Once it has finished it shows the result and turns the timer off, so each page gets
+    the result once. Called on page load too, so a reloaded page shows a running job's
+    progress, or the last result.
+    """
+    _, running, fraction, desc, result = JOB.snapshot()
+    if running:
+        return (
+            gr.update(interactive=False), gr.update(interactive=True),
+            f"⏳ {fraction * 100:.1f}% · {desc}", gr.update(value=_progress_bar_html(fraction), visible=True),
+            gr.update(), gr.update(), gr.update(), gr.Timer(active=True),
+        )
+    idle = (gr.update(interactive=True), gr.update(interactive=False))
+    if result is None:  # nothing has run since the app started
+        return (*idle, gr.update(), gr.update(visible=False), gr.update(), gr.update(), gr.update(), gr.Timer(active=False))
+    if isinstance(result, BaseException):
+        files, dropdown, preview, status = [], gr.update(choices=[], value=None), None, f"❌ Failed: {result}"
+    else:
+        files, dropdown, preview, status = result
+    return (*idle, status, gr.update(visible=False), files, dropdown, preview, gr.Timer(active=False))
+
 
 def update_audio_preview(selected_path):
     return selected_path
@@ -157,6 +197,8 @@ def main(server_name=None, server_port=None, share=False):
                             run_button = gr.Button("Generate", variant="primary")
                             stop_button = gr.Button("Stop", variant="stop", interactive=False)
                         status_box = gr.Textbox(label="Status", value="Idle", interactive=False, lines=1)
+                        progress_bar = gr.HTML(visible=False)
+                        poll_timer = gr.Timer(POLL_SECONDS, active=False)
                     with gr.Column():
                         tts_model = settings["tts_model_dropdown"] if settings["tts_model_dropdown"] in TTS_MODELS else TTS_MODEL_TURBO
                         controls["tts_model_dropdown"] = gr.Dropdown(
@@ -266,34 +308,37 @@ def main(server_name=None, server_port=None, share=False):
                         audio_preview = gr.Audio(label="Audio Preview", interactive=True)
                         audio_dropdown.change(fn=update_audio_preview, inputs=audio_dropdown, outputs=audio_preview)
 
-            # Gradio injects the progress tracker into the first parameter.
-            def run_generation(progress=gr.Progress(), *args):
+            # Generation runs on a background thread (JOB) and the page polls it with short
+            # requests (queue=False), rather than holding one Gradio queue stream open for the
+            # whole job: proxies such as Colab's and Cloudflare's buffer or drop long streams,
+            # which left the progress bar empty and lost the job when the page disconnected.
+            def start_generation(*args):
                 text_file, ref_audio, *setting_values = args
                 if len(setting_values) != len(SETTING_KEYS):
-                    raise ValueError(f"[SETTINGS ERROR] run_generation: got {len(setting_values)} setting values for {len(SETTING_KEYS)} settings!")
-                values = dict(zip(SETTING_KEYS, setting_values))
-                save_settings(dict(values))
-                return generate_and_preview(
-                    values["text_input"], text_file, options_from_settings(values, ref_audio),
-                    progress=progress,
-                )
+                    raise ValueError(f"[SETTINGS ERROR] start_generation: got {len(setting_values)} setting values for {len(SETTING_KEYS)} settings!")
+                if not JOB.running:
+                    values = dict(zip(SETTING_KEYS, setting_values))
+                    save_settings(dict(values))
+                    JOB.start(
+                        generate_and_preview,
+                        values["text_input"], text_file, options_from_settings(values, ref_audio),
+                        progress=JOB,
+                    )
+                # If a job was already running (started from another tab), this page follows it.
+                return poll_job()
 
-            run_event = run_button.click(
-                fn=lambda: (gr.update(interactive=False), gr.update(interactive=True), "⏳ Starting…"),
-                outputs=[run_button, stop_button, status_box],
-                queue=False,
-            ).then(
-                fn=run_generation,
-                # Same order as run_generation's arguments
+            poll_outputs = [run_button, stop_button, status_box, progress_bar,
+                            output_audio, audio_dropdown, audio_preview, poll_timer]
+            run_button.click(
+                fn=start_generation,
+                # Same order as start_generation's arguments
                 inputs=[text_file_input, ref_audio_input] + [controls[k] for k in SETTING_KEYS],
-                outputs=[output_audio, audio_dropdown, audio_preview, status_box],
-            )
-            # .then runs after success or failure, so the buttons always reset.
-            run_event.then(
-                fn=lambda: (gr.update(interactive=True), gr.update(interactive=False)),
-                outputs=[run_button, stop_button],
+                outputs=poll_outputs,
                 queue=False,
+                show_progress="hidden",
             )
+            poll_timer.tick(fn=poll_job, outputs=poll_outputs, queue=False, show_progress="hidden")
+            demo.load(fn=poll_job, outputs=poll_outputs, queue=False, show_progress="hidden")
             stop_button.click(fn=request_stop, outputs=[status_box], queue=False)
 
 

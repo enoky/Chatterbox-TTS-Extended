@@ -87,3 +87,66 @@ class ProgressTracker:
             self.progress(self.overall, desc=f"{desc} ({timing})")
         if CONSOLE_PROGRESS:
             print(f"\033[36m[PROGRESS] {self.overall * 100:5.1f}% {desc} ({timing})\033[0m")
+
+
+class BackgroundJob:
+    """Runs one generation at a time on a background thread and keeps its progress and result.
+
+    The web UI polls this with short requests instead of holding a Gradio queue stream open
+    for the whole job. Proxies in front of the app (Colab's iframe proxy, Cloudflare tunnels)
+    may buffer or cut long-lived streams: with a stream the progress bar stayed empty and the
+    page lost the job when the connection dropped. A page opened or reloaded while a job runs
+    picks its progress back up, and gets the last finished result.
+
+    An instance is also the progress callback that ProgressTracker calls: job(fraction, desc=...).
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._thread = None
+        self.fraction = 0.0
+        self.desc = ""
+        self.result = None   # the job function's return value, set when it finishes
+        self.run_id = 0      # goes up by one with every started job
+
+    def __call__(self, fraction, desc=""):
+        with self._lock:
+            self.fraction = float(fraction)
+            self.desc = desc
+
+    @property
+    def running(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, fn, *args, **kwargs):
+        """Run fn(*args, **kwargs) on a new thread. Returns False if a job is already running."""
+        with self._lock:
+            if self.running:
+                return False
+            self.run_id += 1
+            self.fraction, self.desc, self.result = 0.0, "Starting…", None
+            run_id = self.run_id
+
+            def target():
+                try:
+                    result = fn(*args, **kwargs)
+                except BaseException as e:  # keep the error for the UI instead of losing it
+                    result = e
+                with self._lock:
+                    if self.run_id == run_id:
+                        self.result = result
+
+            self._thread = threading.Thread(target=target, name=f"generation-{run_id}", daemon=True)
+            self._thread.start()
+            return True
+
+    def wait(self, timeout=None):
+        """Block until the current job finishes (for tests and scripts)."""
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def snapshot(self):
+        """(run_id, running, fraction, desc, result) read together."""
+        with self._lock:
+            return self.run_id, self.running, self.fraction, self.desc, self.result
