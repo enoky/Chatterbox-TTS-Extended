@@ -9,7 +9,18 @@ import librosa
 from .models import get_or_load_vc_model
 
 
-def voice_conversion(input_audio_path, target_voice_audio_path, chunk_sec=60, overlap_sec=0.1, disable_watermark=True, pitch_shift=0):
+def voice_conversion(input_audio_path, target_voice_audio_path, chunk_sec=60, overlap_sec=0.1, disable_watermark=True, pitch_shift=0,
+                     tracker=None):
+    """Convert input_audio_path to the voice of target_voice_audio_path. Returns (sample_rate, wav).
+
+    Files longer than chunk_sec are converted in overlapping chunks. tracker, a
+    ProgressTracker, if given, is told about each chunk."""
+    def report(done, total, desc):
+        if tracker is not None:
+            tracker.update(0, 0.0, 1.0, done, total, desc)
+
+    if tracker is not None:
+        tracker.message("Loading the voice conversion model…")
     vc_model = get_or_load_vc_model()
     model_sr = vc_model.sr
 
@@ -23,6 +34,7 @@ def voice_conversion(input_audio_path, target_voice_audio_path, chunk_sec=60, ov
     total_sec = len(wav) / model_sr
 
     if total_sec <= chunk_sec:
+        report(0, 1, "Converting")
         wav_out = vc_model.generate(
             input_audio_path,
             target_voice_path=target_voice_audio_path,
@@ -30,6 +42,7 @@ def voice_conversion(input_audio_path, target_voice_audio_path, chunk_sec=60, ov
             pitch_shift=pitch_shift
         )
         out_wav = wav_out.squeeze(0).numpy()
+        report(1, 1, "Converted")
         return model_sr, out_wav
 
     # chunking logic for long files
@@ -37,9 +50,11 @@ def voice_conversion(input_audio_path, target_voice_audio_path, chunk_sec=60, ov
     overlap_samples = int(overlap_sec * model_sr)
     step_samples = chunk_samples - overlap_samples
 
+    starts = list(range(0, len(wav), step_samples))
     out_chunks = []
     with tempfile.TemporaryDirectory(prefix="vc_chunk_") as tmpdir:
-        for start in range(0, len(wav), step_samples):
+        for i, start in enumerate(starts):
+            report(i, len(starts), f"Converting chunk {i + 1}/{len(starts)}")
             end = min(start + chunk_samples, len(wav))
             chunk = wav[start:end]
             temp_chunk_path = os.path.join(tmpdir, f"chunk_{start}_{end}.wav")
@@ -52,6 +67,7 @@ def voice_conversion(input_audio_path, target_voice_audio_path, chunk_sec=60, ov
             )
             out_chunk_np = out_chunk.squeeze(0).numpy()
             out_chunks.append(out_chunk_np)
+    report(len(starts), len(starts), f"Joining {len(starts)} chunks")
 
     # Crossfade join as before...
     result = out_chunks[0]

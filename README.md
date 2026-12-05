@@ -252,7 +252,7 @@ Convert any voice to sound like another!
 
 No local GPU? Click the **Open in Colab** badge at the top of this page, switch the runtime to a **T4 GPU**, and run the cells in order. The Launch cell prints a public `trycloudflare.com` link (a free Cloudflare quick tunnel, since Gradio's `gradio.live` share servers often refuse Colab) and also embeds the UI in the notebook. Outputs can be saved to Google Drive or downloaded as a zip.
 
-A generation runs on the server, not in your browser tab: if the page disconnects or you reload it, the job keeps going, and the reloaded page shows its progress and then its result.
+Generations and voice conversions run on the server, not in your browser tab: if the page disconnects or you reload it, the job keeps going, and the reloaded page shows its progress and then its result.
 
 ### Run on RunPod
 

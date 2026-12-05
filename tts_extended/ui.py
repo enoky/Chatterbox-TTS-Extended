@@ -23,9 +23,11 @@ from .ui_help import HELP_MARKDOWN
 
 settings = load_settings()
 
-# The one TTS generation the app runs at a time. It lives here, not in a browser session,
-# so it keeps going (and keeps its result) when the page disconnects or is reloaded.
+# The one TTS generation and the one voice conversion the app runs at a time. They live
+# here, not in a browser session, so they keep going (and keep their results) when the page
+# disconnects or is reloaded.
 JOB = BackgroundJob()
+VC_JOB = BackgroundJob()
 POLL_SECONDS = 1.0
 
 
@@ -60,30 +62,72 @@ def _progress_bar_html(fraction):
     )
 
 
-def poll_job():
-    """The UI's view of JOB, for the outputs main() wires to the poll timer:
-    Generate, Stop, status, progress bar, files, preview dropdown, preview audio, timer.
+def _poll(job, failed_result):
+    """The page's view of a BackgroundJob: (running, status, progress bar, result, timer).
 
-    While the job runs this only changes the status and the bar, and keeps the timer on.
-    Once it has finished it shows the result and turns the timer off, so each page gets
-    the result once. Called on page load too, so a reloaded page shows a running job's
-    progress, or the last result.
+    While the job runs, result is None (leave the outputs alone) and the timer stays on.
+    Once it has finished, result is the job's return value (failed_result(error) if it
+    raised) and the timer goes off, so each page gets the result once. Before any job has
+    run, status and result are None as well.
     """
-    _, running, fraction, desc, result = JOB.snapshot()
+    _, running, fraction, desc, result = job.snapshot()
     if running:
-        return (
-            gr.update(interactive=False), gr.update(interactive=True),
-            f"⏳ {fraction * 100:.1f}% · {desc}", gr.update(value=_progress_bar_html(fraction), visible=True),
-            gr.update(), gr.update(), gr.update(), gr.Timer(active=True),
-        )
-    idle = (gr.update(interactive=True), gr.update(interactive=False))
-    if result is None:  # nothing has run since the app started
-        return (*idle, gr.update(), gr.update(visible=False), gr.update(), gr.update(), gr.update(), gr.Timer(active=False))
+        bar = gr.update(value=_progress_bar_html(fraction), visible=True)
+        return True, f"⏳ {fraction * 100:.1f}% · {desc}", bar, None, gr.Timer(active=True)
     if isinstance(result, BaseException):
-        files, dropdown, preview, status = [], gr.update(choices=[], value=None), None, f"❌ Failed: {result}"
-    else:
-        files, dropdown, preview, status = result
-    return (*idle, status, gr.update(visible=False), files, dropdown, preview, gr.Timer(active=False))
+        result = failed_result(result)
+    return False, None, gr.update(visible=False), result, gr.Timer(active=False)
+
+
+def poll_job():
+    """Values for the TTS outputs main() wires to the poll timer: Generate, Stop, status,
+    progress bar, files, preview dropdown, preview audio, timer.
+
+    Also called on page load, so a reloaded page shows a running job's progress, or the
+    last result.
+    """
+    running, status, bar, result, timer = _poll(
+        JOB, lambda e: ([], gr.update(choices=[], value=None), None, f"❌ Failed: {e}"))
+    buttons = (gr.update(interactive=not running), gr.update(interactive=running))
+    if result is None:
+        status_update = gr.update() if status is None else status
+        return (*buttons, status_update, bar, gr.update(), gr.update(), gr.update(), timer)
+    files, dropdown, preview, status = result
+    return (*buttons, status, bar, files, dropdown, preview, timer)
+
+
+def run_voice_conversion(input_audio_path, target_voice_audio_path, disable_watermark, pitch_shift, progress=None):
+    """Convert, save to output/, and return the VC tab's (files, preview, status)."""
+    start = time.time()
+    try:
+        sr, out_wav = voice_conversion(
+            input_audio_path,
+            target_voice_audio_path,
+            disable_watermark=disable_watermark,
+            pitch_shift=pitch_shift,
+            tracker=ProgressTracker(progress),
+        )
+        os.makedirs("output", exist_ok=True)
+        base = os.path.splitext(os.path.basename(input_audio_path))[0]
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")[:-3]
+        out_path = f"output/{base}_vc_{timestamp}.wav"
+        sf.write(out_path, out_wav, sr)
+    except Exception as e:
+        traceback.print_exc()
+        return [], None, f"❌ Failed after {_fmt_secs(time.time() - start)}: {e}"
+    return [out_path], out_path, f"✅ Done in {_fmt_secs(time.time() - start)}: {out_path}"
+
+
+def poll_vc_job():
+    """Values for the VC outputs main() wires to its poll timer: Convert, status,
+    progress bar, files, preview audio, timer. Also called on page load."""
+    running, status, bar, result, timer = _poll(VC_JOB, lambda e: ([], None, f"❌ Failed: {e}"))
+    button = gr.update(interactive=not running)
+    if result is None:
+        status_update = gr.update() if status is None else status
+        return (button, status_update, bar, gr.update(), gr.update(), timer)
+    files, preview, status = result
+    return (button, status, bar, files, preview, timer)
 
 
 def update_audio_preview(selected_path):
@@ -350,34 +394,44 @@ def main(server_name=None, server_port=None, share=False):
                     vc_target_audio = gr.Audio(sources=["upload", "microphone"], type="filepath", label="Target Voice Audio")
                 vc_pitch_shift = gr.Number(value=0, label="Pitch", step=0.5, interactive=True)
                 vc_convert_btn = gr.Button("Run Voice Conversion")
+                vc_status_box = gr.Textbox(label="Status", value="Idle", interactive=False, lines=1)
+                vc_progress_bar = gr.HTML(visible=False)
+                vc_poll_timer = gr.Timer(POLL_SECONDS, active=False)
                 vc_output_files = gr.Files(label="Converted VC Audio File(s)")
                 vc_output_audio = gr.Audio(label="VC Output Preview", interactive=True)
 
-                def _vc_wrapper(input_audio_path, target_voice_audio_path, disable_watermark, pitch_shift):
-                    # Defensive: None means Gradio didn't get file yet
-                    if not input_audio_path or not os.path.exists(input_audio_path):
-                        raise gr.Error("Please upload or record an input audio file.")
-                    if not target_voice_audio_path or not os.path.exists(target_voice_audio_path):
-                        raise gr.Error("Please upload or record a target/reference voice audio file.")
+                # Runs on a background thread and is polled, like Generate on the TTS tab.
+                def start_voice_conversion(input_audio_path, target_voice_audio_path, disable_watermark, pitch_shift):
+                    if not VC_JOB.running:
+                        # None means Gradio didn't get the file yet. The message goes in the
+                        # status box: a gr.Error from a non-queued event shows no pop-up.
+                        missing = None
+                        if not input_audio_path or not os.path.exists(input_audio_path):
+                            missing = "⚠ Please upload or record an input audio file."
+                        elif not target_voice_audio_path or not os.path.exists(target_voice_audio_path):
+                            missing = "⚠ Please upload or record a target/reference voice audio file."
+                        if missing:
+                            button, _, bar, files, preview, timer = poll_vc_job()
+                            return button, missing, bar, gr.update(), gr.update(), timer
+                        VC_JOB.start(
+                            run_voice_conversion,
+                            input_audio_path, target_voice_audio_path, disable_watermark, pitch_shift,
+                            progress=VC_JOB,
+                        )
+                    # If a conversion was already running (started from another tab), this page follows it.
+                    return poll_vc_job()
 
-                    sr, out_wav = voice_conversion(
-                        input_audio_path,
-                        target_voice_audio_path,
-                        disable_watermark=disable_watermark,
-                        pitch_shift=pitch_shift
-                    )
-                    os.makedirs("output", exist_ok=True)
-                    base = os.path.splitext(os.path.basename(input_audio_path))[0]
-                    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")[:-3]
-                    out_path = f"output/{base}_vc_{timestamp}.wav"
-                    sf.write(out_path, out_wav, sr)
-                    return [out_path], out_path  # Files and preview
-
+                vc_poll_outputs = [vc_convert_btn, vc_status_box, vc_progress_bar,
+                                   vc_output_files, vc_output_audio, vc_poll_timer]
                 vc_convert_btn.click(
-                    fn=_vc_wrapper,
+                    fn=start_voice_conversion,
                     inputs=[vc_input_audio, vc_target_audio, controls["disable_watermark_checkbox"], vc_pitch_shift],
-                    outputs=[vc_output_files, vc_output_audio],
+                    outputs=vc_poll_outputs,
+                    queue=False,
+                    show_progress="hidden",
                 )
+                vc_poll_timer.tick(fn=poll_vc_job, outputs=vc_poll_outputs, queue=False, show_progress="hidden")
+                demo.load(fn=poll_vc_job, outputs=vc_poll_outputs, queue=False, show_progress="hidden")
 
         with gr.Accordion("Show Help / Instructions", open=False):
             gr.Markdown(
