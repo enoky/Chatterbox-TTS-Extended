@@ -117,6 +117,8 @@ Chatterbox-TTS-Extended is a *power-user TTS pipeline* for advanced single and b
 - **Inline reference number removal:** Automatically removes numbers after sentence-ending punctuation (e.g., `.188` or `.”3`).
 - **Sound word removal/replacement:** Configurable list for unwanted noises or phrases, e.g., `um`, `ahh`, or mappings like `zzz=>sigh`.
   - Handles standalone words, possessives, quoted patterns, and dash/punctuation-only removals.
+  - Only whole words are replaced (`Er=>air` changes "Er's" but never "Peter's"), and an apostrophe or closing quote after the word is kept as written.
+  - Doubles as a **pronunciation list**: one `Name=>respelling` per line, such as `Iamblichus=>eye-am-blih-kus`. Write respellings in lowercase with hyphens: the cleanup splits a word where a lowercase letter meets a capital (`poyMANdreez` becomes `poy MANdreez`), and a capitalised syllable may be read as letters. Save the list in a settings file to reuse it.
 
 ---
 

@@ -219,10 +219,12 @@ def parse_sound_word_field(user_input):
 def smart_remove_sound_words(text, sound_words):
     for pattern, replacement in sound_words:
         if replacement:
-            # 1. Handle possessive: "Baggins’" or "Baggins'" (optionally with s or S after apostrophe)
+            # 1. Handle possessive: "Baggins’" or "Baggins'" (optionally with s or S after apostrophe).
+            # Only a whole word (Er's, never Peter's), and the apostrophe stays as written, so a
+            # closing quote ('Er') stays a quote rather than becoming 's.
             text = re.sub(
-                r'(?i)(%s)([’\']s?)' % re.escape(pattern),
-                lambda m: replacement + "'s" if m.group(2) else replacement,
+                r'(?i)(?<!\w)(%s)([’\']s?)' % re.escape(pattern),
+                lambda m: replacement + m.group(2),
                 text
             )
             # 2. Replace word in quotes
